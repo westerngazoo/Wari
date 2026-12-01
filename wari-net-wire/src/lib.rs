@@ -31,6 +31,8 @@
 
 #![no_std]
 
+pub mod neighbor;
+
 /// Bytes in the frame produced by [`arp_announce`].
 ///
 /// An ARP-over-Ethernet frame is 42 bytes (14 Ethernet + 28 ARP). We
@@ -119,9 +121,54 @@ const _: () = assert!(OFF_PAD <= ARP_FRAME_LEN);
 /// Never. All indices are compile-time constants checked against
 /// [`ARP_FRAME_LEN`] by the `const` assertions above.
 pub fn arp_announce(mac: [u8; MAC_LEN], ip: [u8; IPV4_LEN]) -> [u8; ARP_FRAME_LEN] {
+    arp_request_frame(BROADCAST, mac, ip, ip)
+}
+
+/// Build a **unicast ARP request** asking `peer_mac` to confirm that it
+/// still owns `peer_ip`.
+///
+/// This is the re-confirmation probe of [`neighbor`]: the peer answers
+/// with an ARP reply aimed at us, and smoltcp refills its neighbor
+/// cache from that reply (smoltcp 0.11 `process_arp` fills from any
+/// ARP packet aimed at our address). Sending it unicast to the MAC we
+/// already know, rather than broadcast, follows lwIP's
+/// `ARP_AGE_REREQUEST_USED_UNICAST` and Linux's NUD `PROBE` state: the
+/// question goes only to the host that can answer it.
+///
+/// # Parameters
+///
+/// - `mac` / `ip`: our interface's addresses (sender fields).
+/// - `peer_mac` / `peer_ip`: the neighbor being re-confirmed.
+///
+/// # Postconditions
+///
+/// Returns exactly [`ARP_FRAME_LEN`] bytes: an ARP request from `mac`
+/// / `ip` for `peer_ip`, addressed at the Ethernet layer to `peer_mac`.
+/// THA is zero (RFC 826: it is what a request asks for). Bytes from the
+/// end of the ARP content to the end are zero.
+///
+/// # Panics
+///
+/// Never; see [`arp_announce`].
+pub fn arp_request(
+    mac: [u8; MAC_LEN],
+    ip: [u8; IPV4_LEN],
+    peer_mac: [u8; MAC_LEN],
+    peer_ip: [u8; IPV4_LEN],
+) -> [u8; ARP_FRAME_LEN] {
+    arp_request_frame(peer_mac, mac, ip, peer_ip)
+}
+
+/// The one ARP-request layout both public builders share.
+fn arp_request_frame(
+    dst_mac: [u8; MAC_LEN],
+    mac: [u8; MAC_LEN],
+    ip: [u8; IPV4_LEN],
+    target_ip: [u8; IPV4_LEN],
+) -> [u8; ARP_FRAME_LEN] {
     let mut f = [0u8; ARP_FRAME_LEN];
 
-    f[OFF_DST_MAC..OFF_DST_MAC + MAC_LEN].copy_from_slice(&BROADCAST);
+    f[OFF_DST_MAC..OFF_DST_MAC + MAC_LEN].copy_from_slice(&dst_mac);
     f[OFF_SRC_MAC..OFF_SRC_MAC + MAC_LEN].copy_from_slice(&mac);
     f[OFF_ETHERTYPE..OFF_ETHERTYPE + 2].copy_from_slice(&ETHERTYPE_ARP);
 
@@ -135,7 +182,7 @@ pub fn arp_announce(mac: [u8; MAC_LEN], ip: [u8; IPV4_LEN]) -> [u8; ARP_FRAME_LE
     f[OFF_SPA..OFF_SPA + IPV4_LEN].copy_from_slice(&ip);
     // THA stays zero: in a request the target hardware address is what
     // we are asking for, and in an announcement nobody needs to answer.
-    f[OFF_TPA..OFF_TPA + IPV4_LEN].copy_from_slice(&ip);
+    f[OFF_TPA..OFF_TPA + IPV4_LEN].copy_from_slice(&target_ip);
 
     f
 }
@@ -207,6 +254,33 @@ mod tests {
         assert_eq!(&c[28..32], &IP, "changing MAC must not disturb SPA");
         assert_ne!(&c[6..12], &a[6..12], "src MAC must follow the input");
         assert_ne!(&c[22..28], &a[22..28], "SHA must follow the input");
+    }
+
+    #[test]
+    fn request_is_unicast_to_the_peer_and_asks_for_its_ip() {
+        let peer_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let peer_ip = [10, 1, 2, 99];
+        let f = arp_request(MAC, IP, peer_mac, peer_ip);
+        assert_eq!(f.len(), 64);
+        assert_eq!(&f[0..6], &peer_mac, "dst must be the peer, not broadcast");
+        assert_eq!(&f[6..12], &MAC, "src must be our MAC");
+        assert_eq!(&f[12..14], &[0x08, 0x06], "ethertype must be ARP");
+        assert_eq!(&f[20..22], &[0x00, 0x01], "OPER must be request");
+        assert_eq!(&f[22..28], &MAC, "SHA must be our MAC");
+        assert_eq!(&f[28..32], &IP, "SPA must be our IP");
+        assert_eq!(&f[32..38], &[0u8; 6], "THA must be zero");
+        assert_eq!(&f[38..42], &peer_ip, "TPA must be the peer's IP");
+        assert_eq!(&f[42..64], &[0u8; 22]);
+    }
+
+    /// The refactor onto the shared builder must not change a single
+    /// byte of the announcement (pinned against literals).
+    #[test]
+    fn announce_is_unchanged_by_the_shared_builder() {
+        let f = arp_announce(MAC, IP);
+        assert_eq!(&f[0..6], &[0xFF; 6]);
+        assert_eq!(&f[38..42], &IP);
+        assert_ne!(arp_request(MAC, IP, [0xFF; 6], [10, 1, 2, 4]), f);
     }
 
     /// A zero MAC means the driver never learned its address. The frame
