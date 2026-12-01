@@ -584,8 +584,8 @@ fn vf2_inv25_self_check() -> Result<(), ()> {
 fn vf2_desc_status(ring: u32, idx: usize) -> u32 {
     let out = core::ptr::addr_of_mut!(VF2_STATUS_OUT);
     // SAFETY: extern host fn; on success the kernel has written the 4
-    // bytes at `out`, a static of this module (INV-14: single-threaded
-    // singleton, no concurrent reader).
+    // bytes at `out`, a static of this module (INV-32: one export at a
+    // time touches it, no concurrent reader).
     unsafe {
         if wari_nic_dma_status(ring, idx as u32, out as u32) != 0 {
             return VF2_STATUS_REFUSED;
@@ -783,8 +783,8 @@ pub static mut VF2_FIRST_PKT: [u8; wari_net_wire::ARP_FRAME_LEN] =
 #[cfg(feature = "vf2")]
 fn fill_first_pkt() {
     let frame = wari_net_wire::arp_announce(netcfg::MAC, netcfg::IP);
-    // SAFETY: INV-14 (Tier-2 driver instance is a boot-initialized
-    // singleton) — bring-up is single-threaded and runs once, and this
+    // SAFETY: INV-32 (driver state is touched by one export at a
+    // time) — bring-up is single-threaded and runs once, and this
     // executes before the descriptor publishing the buffer to DMA, so
     // there is no concurrent reader, hardware or software.
     unsafe {
@@ -824,10 +824,10 @@ static mut TX_SCRATCH: [u8; ETH_FRAME_MAX] = [0u8; ETH_FRAME_MAX];
 fn tx_in_flight() -> bool {
     let used_idx_off = core::ptr::addr_of_mut!(TX_USED) as u32 + 2;
     // SAFETY: `TX_USED` is this module's static; offset 2 is its
-    // `idx: le16`, 2-byte aligned (the ring is 4-byte aligned). INV-14:
-    // single-threaded singleton, the device is the only other writer.
+    // `idx: le16`, 2-byte aligned (the ring is 4-byte aligned). INV-32:
+    // one export at a time, the device is the only other writer.
     let device_idx = unsafe { core::ptr::read_volatile(used_idx_off as *const u16) };
-    // SAFETY: INV-14 — single-threaded singleton; plain read of a
+    // SAFETY: INV-32 — one export at a time; plain read of a
     // static only this module writes.
     device_idx != unsafe { TX_AVAIL_NEXT }
 }
@@ -908,7 +908,7 @@ fn populate_rx() -> Result<(), ()> {
     // call below) acts as the memory barrier the spec requires.
     write_u16_le(rx_avail_off + 2, RX_BUF_COUNT as u16);
 
-    // SAFETY: single-threaded driver context, INV-1 covers exclusivity.
+    // SAFETY: INV-32 (one export at a time touches driver state).
     unsafe {
         RX_AVAIL_NEXT = RX_BUF_COUNT as u16;
     }
@@ -1158,7 +1158,7 @@ mod nic_iface {
     /// Called from `driver_socket_create` (Net-6a).
     pub fn socket_create_tcp() -> Result<i32, i32> {
         use smoltcp::socket::tcp;
-        // SAFETY: single-thread driver (INV-1 generalized).
+        // SAFETY: INV-32 (one export at a time touches driver state).
         unsafe {
             let sockets = match &mut *addr_of_mut!(SOCKETS) {
                 Some(s) => s,
@@ -1253,7 +1253,7 @@ mod nic_iface {
     ///   unexpected state.
     pub fn socket_poll_accept(raw_handle: u32) -> i32 {
         use smoltcp::socket::tcp;
-        // SAFETY: single-thread driver (INV-1 generalized).
+        // SAFETY: INV-32 (one export at a time touches driver state).
         // No poll here: the kernel's `tier2_net::socket_accept` polls
         // with its rdtime clock right before this call. A second clock
         // fed to the same Interface corrupts smoltcp's ARP cache
@@ -1313,7 +1313,7 @@ mod nic_iface {
             \r\n\
             Hello from Wari\n";
 
-        // SAFETY: single-thread driver (INV-1 generalized).
+        // SAFETY: INV-32 (one export at a time touches driver state).
         unsafe {
             let sockets = match &mut *addr_of_mut!(SOCKETS) {
                 Some(s) => s,
@@ -1378,10 +1378,10 @@ mod nic_iface {
     pub fn init(mac: [u8; 6]) -> Result<(), ()> {
         let hwaddr = EthernetAddress::from_bytes(&mac);
         let config = Config::new(HardwareAddress::Ethernet(hwaddr));
-        // SAFETY: `_start` runs once at boot; INV-1 / INV-14
-        // generalized — this static-mut access happens before any
-        // poll. `addr_of_mut!(DEVICE).as_mut()` is sound because
-        // DEVICE is a valid initialized static.
+        // SAFETY: `_start` runs once at boot; INV-32 — this
+        // static-mut access happens before any poll.
+        // `addr_of_mut!(DEVICE).as_mut()` is sound because DEVICE is
+        // a valid initialized static.
         let mut iface = unsafe {
             Interface::new(
                 config,
@@ -1423,7 +1423,8 @@ mod nic_iface {
     /// Returns `true` if any state changed (incoming packet
     /// processed, outgoing packet emitted, ARP entry updated).
     pub fn poll(timestamp_ms: u64) -> bool {
-        // SAFETY: single-thread driver; INV-1 generalized, INV-14
+        // SAFETY: INV-32 (one export at a time touches driver state)
+        // and INV-14 (the kernel never reenters the driver):
         // (INTERFACE, SOCKETS, DEVICE and NEIGHBORS are boot singletons
         // owned by this poll; nothing else holds a reference across it).
         unsafe {
@@ -1651,7 +1652,7 @@ pub mod phy {
             // the closure gets a scratch buffer and the frame is
             // dropped rather than written over one in flight.
             if tx_in_flight() {
-                // SAFETY: INV-14 — TX_SCRATCH is never published to the
+                // SAFETY: INV-32 — TX_SCRATCH is never published to the
                 // device; single-threaded driver, this is its only user.
                 let scratch = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
                 return f(&mut scratch[..len]);
@@ -1895,7 +1896,7 @@ pub mod vf2_phy {
             // and if RBU is asserted clear it and re-ring the tail
             // doorbell to resume the channel.
             //
-            // SAFETY: single-threaded driver (INV-1); statics below are
+            // SAFETY: INV-32 (one export at a time); statics below are
             // written only here.
             unsafe {
                 vf2_state::EMPTY_POLLS = vf2_state::EMPTY_POLLS.wrapping_add(1);
@@ -2131,9 +2132,9 @@ pub mod vf2_phy {
     ///
     /// Called only from the RX watchdog when the poll found no frame, so
     /// no smoltcp `RxToken` is outstanding and rewriting the whole ring is
-    /// safe (INV-1 single-threaded; nothing is mid-consume).
+    /// safe (INV-32: one export at a time; nothing is mid-consume).
     fn vf2_rx_channel_recover() {
-        // SAFETY: INV-1 single-threaded driver; the RX ring is not being
+        // SAFETY: INV-32 (one export at a time); the RX ring is not being
         // walked by software here. Every MMIO write and ring operation
         // is a fenced host fn (`fence w,o` before the device write), so
         // the kernel's descriptor stores precede the SR/tail writes.

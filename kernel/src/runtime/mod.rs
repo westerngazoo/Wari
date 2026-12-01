@@ -171,7 +171,7 @@ pub fn run_tier2_net() -> Result<(), KernelError> {
             socket_send_canned_fn,
         };
         // SAFETY: INV-1 (single-hart) + INV-8 (boot-time post-init)
-        // + one-time install pattern. `kmain` orders this call
+        // + INV-14 (one-time install). `kmain` orders this call
         // before entering the idle loop that calls `tier2_net::poll`.
         unsafe { tier2_net::install(handle) };
         kprintln!("[net] smoltcp interface up, listening on 192.168.50.10/24");

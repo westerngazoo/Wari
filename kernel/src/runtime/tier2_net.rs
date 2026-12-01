@@ -14,8 +14,8 @@
 //! Option<Tier2NetHandle>` written once during boot via `install`,
 //! read via `&mut TIER2_NET` in `poll` calls. Single-hart kernel
 //! (INV-1) means no synchronization; INV-8 establishes
-//! post-init access; INV-14's "single boot install" pattern carries
-//! through to the net handle (call it INV-14 generalized).
+//! post-init access; INV-14 covers this handle as it does
+//! `TIER2_UART` (boot-installed once, never entered reentrantly).
 //!
 //! ## What's stored
 //!
@@ -150,8 +150,8 @@ pub fn next_tick() -> u64 {
 /// module never names `TIER2_NET` directly.
 ///
 /// # Safety
-/// INV-1 single-hart + install-then-read ordering (INV-14
-/// generalized). Caller must not hold another live borrow.
+/// INV-1 single-hart + install-then-read ordering (INV-14).
+/// Caller must not hold another live borrow.
 unsafe fn tier2_net_slot() -> &'static mut Option<Tier2NetHandle> {
     // SAFETY: contract above. addr_of_mut!()/.as_mut() is the
     // 2024-edition-safe way to materialize a `&'static mut` to a
@@ -171,7 +171,7 @@ unsafe fn tier2_net_slot() -> &'static mut Option<Tier2NetHandle> {
 /// - This is the only call to `install` in the lifetime of the
 ///   kernel boot. Subsequent calls would silently overwrite the
 ///   prior handle, leaking its `Store`.
-/// - Called before any `poll` call. INV-8 + INV-14 generalized.
+/// - Called before any `poll` call. INV-8 + INV-14.
 pub unsafe fn install(handle: Tier2NetHandle) {
     // SAFETY: caller's contract above; INV-1 (single-hart) +
     // INV-8 (boot-time post-init) — same justification as
@@ -197,7 +197,7 @@ pub unsafe fn install(handle: Tier2NetHandle) {
 /// would alias the `&mut TIER2_NET`; INV-1 (single-hart) prevents
 /// this in Phase 1b. Phase 2+ SMP migration revisits this.
 pub unsafe fn poll(timestamp_ms: u64) -> Result<i32, KernelError> {
-    // SAFETY: INV-1 + INV-8 + INV-14 generalized. Single-hart
+    // SAFETY: INV-1 + INV-8 + INV-14. Single-hart
     // single accessor; install ran during boot.
     // SAFETY: helper docstring + per-fn SAFETY block above.
     let slot = unsafe { tier2_net_slot() };
@@ -218,7 +218,7 @@ pub unsafe fn poll(timestamp_ms: u64) -> Result<i32, KernelError> {
 /// `install` must have run; INV-1 single-hart for the
 /// `&mut TIER2_NET` accessor.
 pub unsafe fn socket_create(proto: u32) -> Result<i32, KernelError> {
-    // SAFETY: INV-1 + INV-8.
+    // SAFETY: INV-1 + INV-8 + INV-14.
     // SAFETY: helper docstring + per-fn SAFETY block above.
     let slot = unsafe { tier2_net_slot() };
     let h = slot.as_mut().ok_or(KernelError::DriverError)?;
@@ -244,7 +244,7 @@ pub unsafe fn socket_close(handle: u32) -> Result<i32, KernelError> {
             (*addr_of_mut!(ACCEPT_EXPIRED_LOGGED))[handle as usize] = false;
         }
     }
-    // SAFETY: INV-1 + INV-8.
+    // SAFETY: INV-1 + INV-8 + INV-14.
     // SAFETY: helper docstring + per-fn SAFETY block above.
     let slot = unsafe { tier2_net_slot() };
     let h = slot.as_mut().ok_or(KernelError::DriverError)?;
@@ -258,7 +258,7 @@ pub unsafe fn socket_close(handle: u32) -> Result<i32, KernelError> {
 /// # Safety
 /// Same as [`socket_create`].
 pub unsafe fn socket_bind(handle: u32, ip_be: u32, port: u32) -> Result<i32, KernelError> {
-    // SAFETY: INV-1 + INV-8.
+    // SAFETY: INV-1 + INV-8 + INV-14.
     // SAFETY: helper docstring + per-fn SAFETY block above.
     let slot = unsafe { tier2_net_slot() };
     let h = slot.as_mut().ok_or(KernelError::DriverError)?;
@@ -272,7 +272,7 @@ pub unsafe fn socket_bind(handle: u32, ip_be: u32, port: u32) -> Result<i32, Ker
 /// # Safety
 /// Same as [`socket_create`].
 pub unsafe fn socket_listen(handle: u32, backlog: u32) -> Result<i32, KernelError> {
-    // SAFETY: INV-1 + INV-8.
+    // SAFETY: INV-1 + INV-8 + INV-14.
     // SAFETY: helper docstring + per-fn SAFETY block above.
     let slot = unsafe { tier2_net_slot() };
     let h = slot.as_mut().ok_or(KernelError::DriverError)?;
@@ -337,9 +337,8 @@ pub unsafe fn socket_accept(handle: u32, tick_ms: u64) -> Result<i32, KernelErro
             }
         }
     }
-    // SAFETY: INV-1 + INV-8.
-    let slot =
-        unsafe { addr_of_mut!(TIER2_NET).as_mut() }.expect("TIER2_NET ref always valid (static)");
+    // SAFETY: INV-1 + INV-8 + INV-14, through the single accessor.
+    let slot = unsafe { tier2_net_slot() };
     let h = slot.as_mut().ok_or(KernelError::DriverError)?;
     // Drive one smoltcp poll first so any pending SYN is processed
     // into the listening socket's state before we inspect it.
@@ -379,9 +378,8 @@ pub unsafe fn socket_accept(handle: u32, tick_ms: u64) -> Result<i32, KernelErro
 /// # Safety
 /// Same as [`socket_create`].
 pub unsafe fn socket_send_canned(handle: u32, tick_ms: u64) -> Result<i32, KernelError> {
-    // SAFETY: INV-1 + INV-8.
-    let slot =
-        unsafe { addr_of_mut!(TIER2_NET).as_mut() }.expect("TIER2_NET ref always valid (static)");
+    // SAFETY: INV-1 + INV-8 + INV-14, through the single accessor.
+    let slot = unsafe { tier2_net_slot() };
     let h = slot.as_mut().ok_or(KernelError::DriverError)?;
     let queued = h
         .socket_send_canned_fn
