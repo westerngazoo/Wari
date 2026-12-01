@@ -375,9 +375,10 @@ pub fn cap_revoke_impl(proc_id: u8, slot: u32) -> i32 {
 /// # Contract
 ///
 /// - Returns the number of sockets the driver confirmed closed.
-/// - When `caller` is the net driver itself the drain is **skipped**
-///   (returns 0): the driver's wasmi `Store` is live on this stack
-///   and calling back into it would re-enter it. The capless entries
+/// - When `caller` is any Tier-2 driver the drain is **skipped**
+///   (returns 0): that driver's export is running on this stack, and
+///   INV-14 forbids entering a Tier-2 handle from under one (for the
+///   net driver it would re-enter its own live wasmi `Store`). The capless entries
 ///   stay recorded and are closed by the next drain from any other
 ///   context (every Tier-1 socket operation that drops a cap, and
 ///   every tenant teardown).
@@ -388,7 +389,8 @@ pub fn cap_revoke_impl(proc_id: u8, slot: u32) -> i32 {
 ///   stay allocated until reset.
 /// - Never panics.
 fn close_capless_sockets(caller: u8) -> u32 {
-    if caller == super::boot::PROC_ID_TIER2_NET {
+    // INV-14: never enter a Tier-2 handle from under a driver export.
+    if caller == super::boot::PROC_ID_TIER2_NET || caller == super::boot::PROC_ID_TIER2_UART {
         return 0;
     }
     let mut closed = 0;
@@ -538,9 +540,7 @@ pub fn nic_attach_queue_impl<T>(
     if queue_idx as usize >= crate::mmio::dma_mem::RINGS {
         return E_INVAL;
     }
-    if !queue_size.is_power_of_two()
-        || queue_size > wari_validate::dma::KERNEL_RING_ENTRIES
-    {
+    if !queue_size.is_power_of_two() || queue_size > wari_validate::dma::KERNEL_RING_ENTRIES {
         return E_INVAL;
     }
     // VirtIO 1.2 §2.7 alignment: available ring 2-byte, used ring
