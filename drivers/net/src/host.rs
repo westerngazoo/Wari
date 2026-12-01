@@ -13,10 +13,12 @@
 //! `kernel/src/runtime/host_fns.rs` (`register_net_host_fns`) and the
 //! `kernel/src/cap/` functions it delegates to — and:
 //!
-//! 1. **validates every argument there** before acting: the `Net`
-//!    capability at slot 0 of the driver's CSpace, then the
-//!    import-specific range, ownership and ordering checks named in
-//!    each wrapper's contract. A refused call does nothing and
+//! 1. **validates every argument there** before acting: for the
+//!    MMIO, NIC and DMA imports the `Net` capability at slot 0 of the
+//!    driver's CSpace, then the import-specific range, ownership and
+//!    ordering checks named in each wrapper's contract. The log and
+//!    trace imports check no capability: they only format two
+//!    integers and touch no memory. A refused call does nothing and
 //!    returns a negative errno (`E_PERM` = -1, `E_INVAL` = -2,
 //!    `E_NOMEM` = -3, `E_AGAIN` = -4; `cap::syscall`).
 //! 2. **never re-enters this driver** (INV-14): no host function given
@@ -37,14 +39,19 @@
 //!
 //! `nic_dma_status` takes a `&mut u32`, so the safe API cannot point
 //! the kernel at arbitrary driver memory. `nic_attach_queue` and
-//! `nic_dma_set_buf` still take raw offsets: their call sites pass
-//! offsets of ring and buffer statics that the driver keeps accessing
+//! `nic_dma_set_buf` hand driver memory to the *device*, which keeps
+//! reading or writing it by DMA after the call returns; no Rust type
+//! here can express that hand-off, so they are `unsafe fn` and every
+//! call site states why its span is fit (INV-25). Their call sites
+//! pass offsets of ring and buffer statics the driver keeps accessing
 //! through raw pointers while the device owns them, and the INV-25
 //! self-checks pass deliberately bad offsets to prove the kernel
-//! refuses them. Their precondition is documented on each wrapper.
-//! The kernel confines either span to this module's linear memory, so
-//! breaking the precondition can corrupt this driver (the INV-32
-//! failure class), never the kernel or another tenant.
+//! refuses them. The kernel confines either span to this module's
+//! linear memory, so breaking the contract can corrupt this driver
+//! (the INV-32 failure class), never the kernel or another tenant —
+//! given INV-25's standing caveat that linear memory does not move
+//! (the kernel heap never frees; `memory_grow` cannot relocate it
+//! under a live descriptor today).
 
 // The `wari` import module and the `link_name`s are what the signed
 // manifest declares; the sign tool cross-checks each import against
@@ -169,9 +176,10 @@ pub(crate) fn drv_log_u32(tag: u32, val: u32) -> i32 {
 /// overflow under broadcast bursts. See docs/diagnostic-tags.md.
 ///
 /// Always returns 0.
-// Its callers are the vf2 GMAC path; the qemu wasm keeps the import
-// through `qemu_keep_imports` instead.
-#[cfg_attr(feature = "qemu", allow(dead_code))]
+// Every caller is under `net-diag`; without it (the release, debug and
+// bench profiles, and qemu) the import is kept by the `*_keep_imports`
+// pins instead.
+#[cfg_attr(not(feature = "net-diag"), allow(dead_code))]
 #[inline]
 pub(crate) fn drv_trace_u32(tag: u32, val: u32) -> i32 {
     // SAFETY: INV-14. The `drv_trace_u32` closure in
@@ -181,54 +189,30 @@ pub(crate) fn drv_trace_u32(tag: u32, val: u32) -> i32 {
     unsafe { wari_drv_trace_u32(tag, val) }
 }
 
-/// Poll the Notification at CSpace `slot`: 0 if any signal bit is
-/// set, `E_AGAIN` if none. Never blocks.
-///
-/// Errors: `E_INVAL` for a slot past the CSpace; `E_PERM` unless the
-/// slot holds a Notification cap with READ.
-#[allow(dead_code)] // No caller yet; kept so the import set stays declared in one place.
-#[inline]
-pub(crate) fn notification_wait(slot: u32) -> i32 {
-    // SAFETY: INV-14. `cap::syscall::notification_wait_impl`
-    // (kernel/src/cap/syscall.rs) bounds `slot`, checks the cap and
-    // only reads the notification pool; no driver memory, no re-entry.
-    unsafe { wari_notification_wait(slot) }
-}
-
-/// Clear every signal bit of the Notification at CSpace `slot`.
-///
-/// Returns 0. Errors as [`notification_wait`].
-#[allow(dead_code)] // No caller yet; kept so the import set stays declared in one place.
-#[inline]
-pub(crate) fn notification_ack(slot: u32) -> i32 {
-    // SAFETY: INV-14. `cap::syscall::notification_ack_impl`
-    // (kernel/src/cap/syscall.rs) bounds `slot`, checks the cap and
-    // only writes the kernel's notification pool; no driver memory,
-    // no re-entry.
-    unsafe { wari_notification_ack(slot) }
-}
-
 /// VirtIO: bind virtqueue `queue_idx` (0 = rx, 1 = tx) of
 /// `queue_size` entries to the driver's available ring at linear-
 /// memory offset `avail_off` and used ring at `used_off`. The kernel
 /// supplies the descriptor table from its own memory (INV-25) and
 /// writes the queue-config registers.
 ///
-/// **Precondition** (not checked by the type system): both offsets
-/// name ring storage this driver dedicates to the queue for as long
-/// as it is live — the device reads the available ring and writes
-/// the used ring by DMA from then on, so the driver touches them only
-/// through raw pointers / volatile accesses, never a long-lived
-/// reference.
-///
 /// Returns 0. Errors, with nothing claimed: `E_PERM` without
 /// `Net + WRITE`; `E_INVAL` for a bad queue index, a size that is not
-/// a power of two up to the kernel ring, a misaligned offset, a ring
-/// (with its event field) that does not fit in linear memory, a queue
-/// that is still ready, or a non-VirtIO board; `E_NOMEM` if this
-/// module exports no memory.
+/// a power of two up to the kernel ring or above the device's
+/// `QueueNumMax`, a misaligned offset, a ring (with its event field)
+/// that does not fit in linear memory, a queue that is still ready, a
+/// kernel ring that cannot be claimed, or a non-VirtIO board;
+/// `E_NOMEM` if this module exports no memory.
+///
+/// # Safety
+///
+/// Both offsets must name ring storage this driver dedicates to the
+/// queue for as long as it is live: the device reads the available
+/// ring and writes the used ring by DMA from then on, so the driver
+/// may touch them only through raw pointers / volatile accesses,
+/// never a long-lived reference. A call the kernel refuses (the
+/// INV-25 self-checks) hands nothing over.
 #[inline]
-pub(crate) fn nic_attach_queue(
+pub(crate) unsafe fn nic_attach_queue(
     queue_idx: u32,
     avail_off: u32,
     used_off: u32,
@@ -239,7 +223,7 @@ pub(crate) fn nic_attach_queue(
     // alignment and that both rings lie inside this module's linear
     // memory before programming the device; it writes no driver
     // memory itself and does not re-enter this driver. What the
-    // device later does to the rings is the precondition above.
+    // device later does to the rings is the caller's `# Safety` contract.
     unsafe { wari_nic_attach_queue(queue_idx, avail_off, used_off, queue_size) }
 }
 
@@ -262,11 +246,6 @@ pub(crate) fn nic_queue_notify(queue_idx: u32) -> i32 {
 /// it to the device. The kernel forms and stores the whole descriptor
 /// in its own table (ADR-002 step 1, INV-25).
 ///
-/// **Precondition** (not checked by the type system): the span is a
-/// buffer this driver owns and does not otherwise use until it sees
-/// the device give the descriptor back (used ring / OWN clear) — the
-/// device reads it (tx) or writes it (rx) by DMA in the meantime.
-///
 /// Returns 0. Errors, with nothing written: `E_PERM` without
 /// `Net + WRITE`; `E_INVAL` if the ring is not attached by this
 /// driver, `idx` is past its end, the span is not inside linear
@@ -274,14 +253,22 @@ pub(crate) fn nic_queue_notify(queue_idx: u32) -> i32 {
 /// or (GMAC) the descriptor is still device-owned, an rx span is not
 /// exactly `RBSZ` on a bus-width boundary, or a tx length does not
 /// fit; `E_NOMEM` if this module exports no memory.
+///
+/// # Safety
+///
+/// The span must be a buffer this driver owns and does not otherwise
+/// use until it sees the device give the descriptor back (used ring /
+/// OWN clear): the device reads it (tx) or writes it (rx) by DMA in
+/// the meantime. Never a stack or short-lived buffer. A call the
+/// kernel refuses (the INV-25 self-checks) hands nothing over.
 #[inline]
-pub(crate) fn nic_dma_set_buf(ring: u32, idx: u32, buf_off: u32, len: u32) -> i32 {
+pub(crate) unsafe fn nic_dma_set_buf(ring: u32, idx: u32, buf_off: u32, len: u32) -> i32 {
     // SAFETY: INV-14, INV-25. `cap::dma::nic_dma_set_buf_impl`
     // (kernel/src/cap/dma.rs) checks the cap, ring ownership, index
     // and `span_in_linmem` before writing a kernel-owned descriptor;
     // it writes no driver memory itself and does not re-enter this
     // driver. What the device later does to the span is the
-    // precondition above.
+    // caller's `# Safety` contract.
     unsafe { wari_nic_dma_set_buf(ring, idx, buf_off, len) }
 }
 

@@ -278,7 +278,11 @@ static mut TX_USED: UsedRing = UsedRing {
 ///
 /// `queue_idx`: 0 = rx, 1 = tx (VirtIO-net §5.1.6.1 convention).
 fn attach_queue(queue_idx: u32, avail_off: u32, used_off: u32) -> Result<(), ()> {
-    let r = host::nic_attach_queue(queue_idx, avail_off, used_off, QUEUE_SIZE);
+    // SAFETY: INV-25, INV-32. Callers pass the offsets of the
+    // `RX_AVAIL`/`RX_USED` or `TX_AVAIL`/`TX_USED` statics, dedicated to
+    // this queue for the driver's lifetime and only ever touched
+    // through raw pointers once the device owns them.
+    let r = unsafe { host::nic_attach_queue(queue_idx, avail_off, used_off, QUEUE_SIZE) };
     if r == 0 {
         Ok(())
     } else {
@@ -420,23 +424,36 @@ fn vf2_inv25_self_check() -> Result<(), ()> {
     };
     let base = plat::NIC_BASE;
     // A refused call writes nothing (see `host`).
+    //
+    // SAFETY (each `nic_dma_set_buf` below): INV-25. These are the
+    // self-check's deliberately invalid hand-offs; the kernel must
+    // refuse every one, and if it accepts any, bring-up aborts before
+    // the DMA engine starts, so the device never touches the span.
     let checks: [(u32, i32); 13] = [
         (
             TAG_DMA_OOB,
-            host::nic_dma_set_buf(RING_RX, 1, mem_end, VF2_RBSZ),
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, mem_end, VF2_RBSZ) },
         ),
         (
             TAG_DMA_LEN,
-            host::nic_dma_set_buf(RING_RX, 1, mem_end - 64, VF2_RBSZ),
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, mem_end - 64, VF2_RBSZ) },
         ),
-        (TAG_DMA_BSZ, host::nic_dma_set_buf(RING_RX, 1, buf1, 2048)),
+        (
+            TAG_DMA_BSZ,
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, buf1, 2048) },
+        ),
         (
             TAG_DMA_ALIGN,
-            host::nic_dma_set_buf(RING_RX, 1, buf1 + 4, VF2_RBSZ),
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, buf1 + 4, VF2_RBSZ) },
         ),
         (
             TAG_DMA_OWN,
-            host::nic_dma_set_buf(RING_RX, 0, buf0, VF2_RBSZ),
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 0, buf0, VF2_RBSZ) },
         ),
         (
             TAG_DMA_LIST,
@@ -804,7 +821,10 @@ fn populate_rx() -> Result<(), ()> {
     // physical address and cannot store to a descriptor).
     for i in 0..RX_BUF_COUNT {
         let buf_off = rx_buf0_off + (i as u32) * (ETH_FRAME_MAX as u32);
-        if host::nic_dma_set_buf(RING_RX, i as u32, buf_off, ETH_FRAME_MAX as u32) != 0 {
+        // SAFETY: INV-25, INV-32. `buf_off` is `RX_BUFS[i]`, a static
+        // rx buffer the driver reads only after the device returns
+        // descriptor `i` in the used ring.
+        if unsafe { host::nic_dma_set_buf(RING_RX, i as u32, buf_off, ETH_FRAME_MAX as u32) } != 0 {
             return Err(());
         }
     }
@@ -871,7 +891,10 @@ pub fn driver_tx_send(buf_off: u32, len: u32) -> i32 {
     // The kernel validates `[buf_off, buf_off + len)` against our
     // lin-mem and writes the descriptor (INV-25). On the TX ring it
     // is never device-writable: the device reads, doesn't write.
-    if host::nic_dma_set_buf(RING_TX, desc_idx as u32, buf_off, len) != 0 {
+    // SAFETY: INV-25, INV-32. `buf_off` is the static `TX_BUF` (see the
+    // callers); `tx_in_flight()` was false above and the driver does
+    // not write it again until the device returns the descriptor.
+    if unsafe { host::nic_dma_set_buf(RING_TX, desc_idx as u32, buf_off, len) } != 0 {
         return -1;
     }
 
@@ -961,7 +984,9 @@ pub fn driver_rx_recycle(desc_idx: u32) -> i32 {
 
     // Rewrite the descriptor (idempotent): the kernel re-validates
     // the span and rewrites the whole descriptor (INV-25).
-    if host::nic_dma_set_buf(RING_RX, desc_idx, buf_off, ETH_FRAME_MAX as u32) != 0 {
+    // SAFETY: INV-25, INV-32. `RX_BUFS[desc_idx]`, a static rx buffer
+    // whose frame the caller has finished with (it is being recycled).
+    if unsafe { host::nic_dma_set_buf(RING_RX, desc_idx, buf_off, ETH_FRAME_MAX as u32) } != 0 {
         return -1;
     }
 
@@ -2393,11 +2418,18 @@ fn init_virtio() -> Result<[u8; 6], ()> {
     // refuses to bring the device up rather than run on a kernel that
     // no longer checks. The adversarial test
     // `tests/security/tests/dma_escape.rs` asserts all nine tags.
-    let rc_oob = host::nic_dma_set_buf(RING_RX, 0, u32::MAX - 64, ETH_FRAME_MAX as u32);
+    // The three `nic_dma_set_buf` below are deliberately invalid
+    // hand-offs the kernel must refuse; if it accepts one, the driver
+    // refuses to bring the device up, so nothing is DMA'd.
+    // SAFETY: INV-25 self-check, as described above.
+    let rc_oob = unsafe { host::nic_dma_set_buf(RING_RX, 0, u32::MAX - 64, ETH_FRAME_MAX as u32) };
     let _ = host::drv_log_u32(TAG_DMA_OOB, rc_oob as u32);
-    let rc_idx = host::nic_dma_set_buf(RING_RX, QUEUE_SIZE, rx_avail_off, ETH_FRAME_MAX as u32);
+    // SAFETY: INV-25 self-check, as above.
+    let rc_idx =
+        unsafe { host::nic_dma_set_buf(RING_RX, QUEUE_SIZE, rx_avail_off, ETH_FRAME_MAX as u32) };
     let _ = host::drv_log_u32(TAG_DMA_IDX, rc_idx as u32);
-    let rc_len = host::nic_dma_set_buf(RING_RX, 0, rx_avail_off, u32::MAX / 2);
+    // SAFETY: INV-25 self-check, as above.
+    let rc_len = unsafe { host::nic_dma_set_buf(RING_RX, 0, rx_avail_off, u32::MAX / 2) };
     let _ = host::drv_log_u32(TAG_DMA_LEN, rc_len as u32);
     let rc_qnum = host::net_mmio_write32(plat::NIC_BASE + VIRTIO_MMIO_QUEUE_NUM, 1024);
     let _ = host::drv_log_u32(TAG_DMA_QNUM, rc_qnum as u32);
@@ -3367,7 +3399,9 @@ pub fn driver_start() {
         // linear-memory offset; 'PKTo' logs its answer.
         fill_first_pkt();
         let pkt_off = core::ptr::addr_of!(VF2_FIRST_PKT) as u32;
-        let rc_pkt = host::nic_dma_set_buf(RING_TX, 0, pkt_off, 64);
+        // SAFETY: INV-25, INV-32. `VF2_FIRST_PKT` is a static filled once
+        // above and never written again; the device only reads it.
+        let rc_pkt = unsafe { host::nic_dma_set_buf(RING_TX, 0, pkt_off, 64) };
         let _ = host::drv_log_u32(0x504B_546F, rc_pkt as u32); // 'PKTo'
 
         // Build 134 — MAC_RXQ_CTRL0 (0x00A0) bits[1:0] = RXQ0EN.
@@ -3450,7 +3484,9 @@ pub fn driver_start() {
             // SAFETY: INV-32. `addr_of!` forms no reference; the index
             // expression on the static needs the unsafe block.
             let buf_off = unsafe { core::ptr::addr_of!(VF2_RX_BUFS.bufs[i]) as u32 };
-            host::nic_dma_set_buf(RING_RX, i as u32, buf_off, VF2_RBSZ) == 0
+            // SAFETY: INV-25, INV-32. `VF2_RX_BUFS.bufs[i]`, a static rx
+            // buffer read only after the device clears OWN on descriptor i.
+            unsafe { host::nic_dma_set_buf(RING_RX, i as u32, buf_off, VF2_RBSZ) == 0 }
         };
         let mut armed = arm(0) as u32;
         if vf2_inv25_self_check().is_err() {
@@ -3717,7 +3753,9 @@ pub fn driver_start() {
         // Re-fire a TX broadcast ARP so any switch/AP/router on
         // the LAN responds and we get RX traffic in our wait
         // window. Reuse VF2_FIRST_PKT — descriptor 1.
-        let _ = host::nic_dma_set_buf(RING_TX, 1, pkt_off, 64);
+        // SAFETY: INV-25, INV-32. Same read-only static frame as
+        // descriptor 0 above.
+        let _ = unsafe { host::nic_dma_set_buf(RING_TX, 1, pkt_off, 64) };
         // Update TX tail pointer to descriptor[2].
         let _ = host::nic_ring_kick(RING_TX, 2);
 
