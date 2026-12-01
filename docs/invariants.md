@@ -698,6 +698,42 @@ step 3b before any untrusted process runs (a per-call byte cap with a
 short count, as the return value already allows, or the Tier-2 UART
 queue WASI `fd_write` uses).
 
+### INV-32 · A Tier-2 Driver's Internal State Is Touched by One Thread, One Export at a Time *(Phase 2)*
+
+> A Tier-2 driver's own `static mut` state — in the net driver
+> `INTERFACE`, `SOCKETS`, `DEVICE`, `NEIGHBORS`, the socket buffer
+> pool, the VirtIO ring indices and buffers, and `vf2_state` — is only
+> ever accessed from inside one call to one of that driver's exports.
+> The driver is a single `wasm32` instance with no threads, and the
+> kernel never enters it reentrantly (INV-14), so at any moment at most
+> one export, and nothing else, is running in its linear memory.
+
+**Why it is its own invariant.** INV-14 is about the kernel's handle
+to the driver; this is about the driver's statics, inside its sandbox.
+The arguments differ and so do the ways they fail. A wrong `&mut` to a
+driver static is undefined behaviour *inside the driver*: wasm bounds
+it to the driver's linear memory, so it cannot reach the kernel or
+another tenant, but it can corrupt the driver's own rings and sockets
+— the data path every tenant shares. The kernel handle's failure is
+kernel UB.
+
+**Enforcement.** `wasm32-unknown-unknown` without the `atomics` /
+shared-memory features has one thread. The kernel enters a driver only
+through its INV-14 handle, which is never entered reentrantly. Inside
+the driver, `static mut` is reached through `addr_of_mut!` and the
+`&mut` does not outlive the export call.
+
+**When this breaks**: the driver moves to U-mode (ADR-004 step 6) —
+still one instance per process, but the rule must then be restated for
+that process; more than one instance of the same driver module sharing
+memory; wasm threads; an export that calls back into another export of
+the same driver through a host function.
+
+**Tests.** The same tripwire as INV-14
+(`tests/security/tests/tier2_no_reentry.rs`). There is no runtime
+test that could observe two exports at once, because the structure
+makes it impossible to construct.
+
 ### INV-24 · Wire-Format Literals Are Derived, Never Transcribed *(Phase 1c)*
 
 > Any byte sequence a driver places on a physical medium is
@@ -754,25 +790,52 @@ has passed signature check in this boot.
 manifests (INV-11's full form). Phase 0's single-pubkey fast path is
 replaced.
 
-### INV-14 · Tier-2 Driver Instance Is a Boot-Initialized Singleton
+### INV-14 · Each Tier-2 Driver Handle the Kernel Holds Is a Boot-Installed Singleton, Never Entered Reentrantly
 
-> The Tier-2 UART driver's `wasmi::Instance` (with its `Store` and the
-> typed `write` function handle) is held in a static
-> `Option<Tier2UartHandle>` installed exactly once at boot via
-> `tier2_uart::install`. Subsequent `tier2_uart::write` calls obtain
-> a `&mut TIER2_UART` and rely on INV-1 (single-hart) for exclusivity.
+> The kernel holds one handle per Tier-2 driver — the driver's
+> `wasmi::Instance`, its `Store` and the typed export handles — in a
+> static `Option<…>` installed exactly once at boot:
+> `TIER2_UART` (`runtime::tier2_uart::install`) and `TIER2_NET`
+> (`runtime::tier2_net::install`). Every later call
+> (`tier2_uart::write`; `tier2_net::poll` and the `socket_*` calls)
+> takes `&mut` to that static and relies on INV-1 (single hart) for
+> exclusivity. **No path that runs while a driver export is executing
+> calls back into any Tier-2 handle**: the host functions given to
+> Tier-2 drivers (`runtime/host_fns.rs`), the interrupt path
+> (`trap.rs` → `mmio/plic.rs`) and the kernel console (`kputc.rs`,
+> raw UART MMIO, never the Tier-2 UART) do not name `tier2_uart`,
+> `tier2_net` or the scheduler.
 
-**Consequence**: the WASI `fd_write` host fn (called from Tier-1) safely
-reaches into the singleton without locks. Cross-tier marshaling
-(`Memory::write` into the driver's linear memory + typed-call into
-its `write` export) becomes a synchronous, single-threaded sequence.
+**Why the no-reentry clause is part of the invariant.** INV-1 rules
+out a second hart, not a second caller on the same hart. If a host
+function, an interrupt handler or `kprintln!` called into a Tier-2
+handle while that driver's export was running, the kernel would hold
+two `&mut` to the same `Store` — undefined behaviour in the kernel,
+reachable from whatever the driver or the device does. Today no such
+path exists (checked: host functions reach only `cap`, `error`,
+`validate` and `mmio::dma_mem`; the IRQ path only the UART, the PLIC
+and SBI reset); the clause makes keeping it that way a rule.
 
-**When this breaks**: SMP. INV-1's failure mode propagates here;
-every `tier2_uart::write` call site needs a per-hart or locked
-discipline. INV-14 also breaks if a second `install` ever lands —
-the second handle would silently shadow the first, leaking the
-previous Store. Enforced structurally by the `unsafe fn install`
-contract: caller must guarantee one-time invocation pre-runtime use.
+**Enforcement.** `install` is `unsafe` with a one-call contract.
+Single accessor per handle (`tier2_net_slot`, the `TIER2_UART`
+accesses in `tier2_uart.rs`). Source tripwire:
+`tests/security/tests/tier2_no_reentry.rs` fails if the host-function,
+interrupt or console modules start naming a Tier-2 handle or the
+scheduler.
+
+**Consequence**: the WASI `fd_write` host fn (Tier-1) and the Tier-1
+socket syscalls reach the singletons without locks; cross-tier
+marshaling is a synchronous, single-threaded sequence.
+
+**When this breaks**: SMP (INV-1's failure mode: every call site needs
+a per-hart instance or a lock; ADR-001's multikernel gives each hart
+its own kernel, which keeps this per-hart). A second `install` would
+silently shadow the first and leak its `Store`. A host function that
+needs another driver (e.g. the net driver logging through the Tier-2
+UART) must not be added without a queue in between.
+
+**Not covered**: the driver's *own* statics, inside its sandbox — that
+is INV-32.
 
 ---
 
@@ -829,6 +892,11 @@ contract: caller must guarantee one-time invocation pre-runtime use.
 | `kernel/src/runtime/tier2_uart.rs` (`install`) | `addr_of_mut!(TIER2_UART)` write of the `Option<Tier2UartHandle>` singleton | INV-1, INV-8, INV-14 | One-time boot install of the Tier-2 UART driver handle, called from `runtime::run_tier2_uart` before any Tier-1 host fn dispatch |
 | `kernel/src/runtime/tier2_uart.rs` (`write`)   | `addr_of_mut!(TIER2_UART)` mutable read; `Memory::write` into driver lin-mem; `TypedFunc::call` into driver `write` export | INV-1, INV-8, INV-14 | Single-hart post-init access to the singleton; cross-tier marshaling is bounds-checked by wasmi |
 | `kernel/src/runtime/wasi.rs` (`host_fd_write`) | `unsafe { tier2_uart::write(&bytes[..n]) }` call from Tier-1 host fn dispatch | INV-1, INV-8, INV-14 | The Tier-1 → Tier-2 → MMIO marshaling chain; capability gate (`caps.stdout`) and fd validation precede |
+| `kernel/src/runtime/tier2_net.rs` (`install`) | `addr_of_mut!(TIER2_NET)` write of the `Option<Tier2NetHandle>` singleton | INV-1, INV-8, INV-14 | One-time boot install from `runtime::run_tier2_net`, after the driver's `_start` |
+| `kernel/src/runtime/tier2_net.rs` (`tier2_net_slot`, and its callers `poll`, `socket_*`) | `&mut *addr_of_mut!(TIER2_NET)`; typed calls into the driver's exports | INV-1, INV-8, INV-14 | Single accessor; callers are the idle loop and Tier-1 socket syscalls, never code that runs under a driver export (`tier2_no_reentry.rs`) |
+| `drivers/net/src/lib.rs` (`nic_iface::init`, `nic_iface::poll`, socket pool) | `addr_of_mut!` to `INTERFACE`, `SOCKETS`, `DEVICE`, `NEIGHBORS`, `SOCKETS_STORAGE` and the buffer pool | INV-32 | Inside the driver sandbox; one export at a time touches them |
+| `drivers/net/src/lib.rs` (VirtIO `phy`, `vf2_phy`, `vf2_state`, `fill_first_pkt`, ring index statics) | reads/writes of the driver's ring buffers, indices and bring-up state; `read_volatile` of device-written ring fields | INV-32 (+ INV-25 for descriptor ownership) | Inside the driver sandbox; the device is the only other writer of the rings |
+| `drivers/net/src/lib.rs` (calls to `wari_*` host imports) | `unsafe extern` calls into kernel host functions | INV-14 (the host side never reenters a driver), INV-25 | Each import validates its arguments in the kernel (`runtime/host_fns.rs`). **Gap:** most of these blocks, chiefly in the VF2 GMAC bring-up, have no `SAFETY` comment yet, because `drivers/net` does not inherit the workspace lints (`undocumented_unsafe_blocks`); tracked separately |
 | `kernel/src/runtime/loader.rs` (`load_tier1`)  | *No `unsafe` blocks.* The Tier-1 path is pure wasmi orchestration; the unsafe surface lives in `tier2_uart` (singleton) and `wasi` (delegating to that singleton). | — | — |
 
 ---
