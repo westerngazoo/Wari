@@ -14,8 +14,8 @@
 //! Option<Tier2NetHandle>` written once during boot via `install`,
 //! read via `&mut TIER2_NET` in `poll` calls. Single-hart kernel
 //! (INV-1) means no synchronization; INV-8 establishes
-//! post-init access; INV-14's "single boot install" pattern carries
-//! through to the net handle (call it INV-14 generalized).
+//! post-init access; INV-14 covers this handle as it does
+//! `TIER2_UART` (boot-installed once, never entered reentrantly).
 //!
 //! ## What's stored
 //!
@@ -150,8 +150,7 @@ pub fn next_tick() -> u64 {
 /// module never names `TIER2_NET` directly.
 ///
 /// # Safety
-/// INV-1 single-hart + install-then-read ordering (INV-14
-/// generalized). Caller must not hold another live borrow.
+/// INV-1 single-hart + install-then-read ordering (INV-14). Caller must not hold another live borrow.
 unsafe fn tier2_net_slot() -> &'static mut Option<Tier2NetHandle> {
     // SAFETY: contract above. addr_of_mut!()/.as_mut() is the
     // 2024-edition-safe way to materialize a `&'static mut` to a
@@ -171,7 +170,7 @@ unsafe fn tier2_net_slot() -> &'static mut Option<Tier2NetHandle> {
 /// - This is the only call to `install` in the lifetime of the
 ///   kernel boot. Subsequent calls would silently overwrite the
 ///   prior handle, leaking its `Store`.
-/// - Called before any `poll` call. INV-8 + INV-14 generalized.
+/// - Called before any `poll` call. INV-8 + INV-14.
 pub unsafe fn install(handle: Tier2NetHandle) {
     // SAFETY: caller's contract above; INV-1 (single-hart) +
     // INV-8 (boot-time post-init) — same justification as
@@ -197,7 +196,7 @@ pub unsafe fn install(handle: Tier2NetHandle) {
 /// would alias the `&mut TIER2_NET`; INV-1 (single-hart) prevents
 /// this in Phase 1b. Phase 2+ SMP migration revisits this.
 pub unsafe fn poll(timestamp_ms: u64) -> Result<i32, KernelError> {
-    // SAFETY: INV-1 + INV-8 + INV-14 generalized. Single-hart
+    // SAFETY: INV-1 + INV-8 + INV-14. Single-hart
     // single accessor; install ran during boot.
     // SAFETY: helper docstring + per-fn SAFETY block above.
     let slot = unsafe { tier2_net_slot() };
