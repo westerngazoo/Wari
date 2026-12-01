@@ -1438,20 +1438,22 @@ mod nic_iface {
             let device = addr_of_mut!(DEVICE)
                 .as_mut()
                 .expect("DEVICE static is non-null");
+            // Irrefutable while only `medium-ethernet` is enabled; a new
+            // medium makes this a compile error, not a silent skip.
+            let HardwareAddress::Ethernet(EthernetAddress(mac)) = iface.hardware_addr();
             let schedule = &mut *addr_of_mut!(NEIGHBORS);
             let mut observed = Observed {
                 inner: device,
                 schedule,
                 now_ms: timestamp_ms,
+                our_mac: mac,
+                our_ip: IP_OCTETS,
             };
             let changed =
                 iface.poll(Instant::from_millis(timestamp_ms as i64), &mut observed, sockets);
             // Re-confirm a live neighbor before smoltcp's 60 s cache
             // entry expires; its ARP reply refills the entry on a later
             // poll (PM-77).
-            // Irrefutable while only `medium-ethernet` is enabled; a new
-            // medium makes this a compile error, not a silent skip.
-            let HardwareAddress::Ethernet(EthernetAddress(mac)) = iface.hardware_addr();
             let probed = arp_refresh::send_due_probe(
                 observed.inner,
                 observed.schedule,

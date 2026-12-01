@@ -33,20 +33,43 @@
 //! # Trust
 //!
 //! Every input is a frame from the network, so every input is hostile
-//! until filtered: only unicast IPv4 senders in our own subnet, other
-//! than ourselves and the subnet's broadcast address, are recorded, and
-//! the table never holds more than `N` neighbors. A flood of spoofed
-//! senders evicts entries; it cannot grow memory or the probe rate
-//! (at most `N` probes per interval).
+//! until filtered:
+//!
+//! - Only frames addressed **to us** count: our MAC as the Ethernet
+//!   destination and our IP as the IPv4 destination. The VF2's GMAC
+//!   runs promiscuous, and multicast (mDNS, SSDP) reaches every host;
+//!   probing those senders would fill smoltcp's 4-entry neighbor cache
+//!   with hosts that never talk to us and evict the one that does —
+//!   the very loss this fixes.
+//! - Only unicast senders in our own subnet, other than ourselves and
+//!   the subnet's network and broadcast addresses, are recorded.
+//! - The table holds at most `N` neighbors, and probes are spaced at
+//!   least [`REFRESH_INTERVAL_MS`]` / N` apart whatever the input, so a
+//!   flood of spoofed senders cannot grow memory or the probe rate
+//!   past `N` per interval.
+//!
+//! A host on the LAN can still forge a frame with a neighbor's IP and
+//! its own MAC, redirecting that neighbor's next probe to itself. That
+//! is no new capability: smoltcp already accepts any ARP reply aimed at
+//! us, which poisons the cache directly.
+//!
+//! # What this does not fix
+//!
+//! A neighbor that falls silent for longer than smoltcp's lifetime is
+//! forgotten, and the first reply after it speaks again is still
+//! dropped while smoltcp resolves it. That is smoltcp's missing
+//! pending-packet queue, out of scope here.
 
 use crate::{IPV4_LEN, MAC_LEN};
 
 /// How often a live neighbor is re-confirmed, in milliseconds.
 ///
-/// Half of smoltcp 0.11's 60 s `ENTRY_LIFETIME`, so the reply to one
-/// probe refills the entry with a full interval of margin before it
-/// would expire, even if one probe or its reply is lost.
-pub const REFRESH_INTERVAL_MS: u64 = 30_000;
+/// A third of smoltcp 0.11's 60 s `ENTRY_LIFETIME`. A reply to the
+/// probe at `P` keeps the entry until about `P + 60 s`; if the probe at
+/// `P + 20 s` or its reply is lost, the one at `P + 40 s` still refills
+/// it with a full interval to spare. (Half the lifetime would leave no
+/// margin at all for one lost probe.)
+pub const REFRESH_INTERVAL_MS: u64 = 20_000;
 
 /// A neighbor silent for this long is no longer re-confirmed, in
 /// milliseconds: equal to smoltcp's lifetime, past which its entry
@@ -58,12 +81,16 @@ pub const ACTIVE_WINDOW_MS: u64 = 60_000;
 const ETH_HEADER_LEN: usize = 14;
 /// Offset of the EtherType within the Ethernet header.
 const OFF_ETHERTYPE: usize = 12;
+/// Offset of the destination MAC within the Ethernet header.
+const OFF_DST_MAC: usize = 0;
 /// Offset of the source MAC within the Ethernet header.
 const OFF_SRC_MAC: usize = 6;
 /// Minimum IPv4 header length (IHL = 5).
 const IPV4_MIN_HEADER_LEN: usize = 20;
 /// Offset of the source address within the IPv4 header.
 const OFF_IPV4_SRC: usize = 12;
+/// Offset of the destination address within the IPv4 header.
+const OFF_IPV4_DST: usize = 16;
 /// EtherType of IPv4.
 const ETHERTYPE_IPV4: [u8; 2] = [0x08, 0x00];
 /// IPv4 version nibble.
@@ -71,35 +98,49 @@ const IPV4_VERSION: u8 = 4;
 /// Group bit of the first MAC octet (IEEE 802: 1 = multicast/broadcast).
 const MAC_GROUP_BIT: u8 = 0x01;
 
-/// The sender of an IPv4-over-Ethernet frame: `(source MAC, source IP)`.
+/// The sender of an IPv4-over-Ethernet frame **addressed to us**:
+/// `(source MAC, source IP)`.
 ///
 /// # Postconditions
 ///
 /// `Some` only for a frame long enough to hold an Ethernet header and a
-/// minimal IPv4 header, with EtherType IPv4 and IP version 4. No other
-/// field is trusted or checked here; [`NeighborRefresh::heard`] filters
-/// the addresses.
+/// minimal IPv4 header, with EtherType IPv4, IP version 4, Ethernet
+/// destination `our_mac` and IPv4 destination `our_ip`. The sender
+/// addresses are not trusted here; [`NeighborRefresh::heard`] filters
+/// them.
 ///
 /// # Errors
 ///
-/// `None` for anything else (short, ARP, IPv6, malformed).
+/// `None` for anything else: short, ARP, IPv6, malformed, broadcast or
+/// multicast, or unicast to another host (seen in promiscuous mode).
 ///
 /// # Example
 ///
 /// ```
 /// use wari_net_wire::neighbor::ipv4_sender;
+/// let (us_mac, us_ip) = ([2, 0, 0, 0, 0, 1], [10, 0, 0, 1]);
 /// let mut f = [0u8; 34];
+/// f[0..6].copy_from_slice(&us_mac);
 /// f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 7]);
 /// f[12..14].copy_from_slice(&[0x08, 0x00]);
 /// f[14] = 0x45;
 /// f[26..30].copy_from_slice(&[10, 0, 0, 7]);
-/// assert_eq!(ipv4_sender(&f), Some(([2, 0, 0, 0, 0, 7], [10, 0, 0, 7])));
-/// assert_eq!(ipv4_sender(&f[..33]), None);
+/// f[30..34].copy_from_slice(&us_ip);
+/// assert_eq!(ipv4_sender(&f, us_mac, us_ip), Some(([2, 0, 0, 0, 0, 7], [10, 0, 0, 7])));
+/// assert_eq!(ipv4_sender(&f[..33], us_mac, us_ip), None);
+/// assert_eq!(ipv4_sender(&f, [0xFF; 6], us_ip), None, "not to us");
 /// ```
-pub fn ipv4_sender(frame: &[u8]) -> Option<([u8; MAC_LEN], [u8; IPV4_LEN])> {
+pub fn ipv4_sender(
+    frame: &[u8],
+    our_mac: [u8; MAC_LEN],
+    our_ip: [u8; IPV4_LEN],
+) -> Option<([u8; MAC_LEN], [u8; IPV4_LEN])> {
+    let dst_ip = ETH_HEADER_LEN + OFF_IPV4_DST;
     if frame.len() < ETH_HEADER_LEN + IPV4_MIN_HEADER_LEN
         || frame[OFF_ETHERTYPE..OFF_ETHERTYPE + 2] != ETHERTYPE_IPV4
         || frame[ETH_HEADER_LEN] >> 4 != IPV4_VERSION
+        || frame[OFF_DST_MAC..OFF_DST_MAC + MAC_LEN] != our_mac
+        || frame[dst_ip..dst_ip + IPV4_LEN] != our_ip
     {
         return None;
     }
@@ -134,15 +175,28 @@ pub struct Probe {
 /// The schedule: up to `N` live neighbors and when each was last probed.
 ///
 /// Invariants: at most one entry per IP; every entry passed the
-/// [`heard`](Self::heard) filter.
+/// [`heard`](Self::heard) filter; two probes are never less than
+/// [`Self::MIN_PROBE_GAP_MS`] apart.
 #[derive(Debug)]
 pub struct NeighborRefresh<const N: usize> {
     our_ip: [u8; IPV4_LEN],
     netmask: u32,
     entries: [Option<Entry>; N],
+    /// When the last probe of any neighbor went out.
+    last_any_probe_ms: Option<u64>,
 }
 
 impl<const N: usize> NeighborRefresh<N> {
+    /// Minimum spacing between any two probes, in milliseconds: the
+    /// interval shared among the `N` slots, so the table never emits
+    /// more than `N` probes per [`REFRESH_INTERVAL_MS`], even when a
+    /// flood replaces its entries faster than that.
+    pub const MIN_PROBE_GAP_MS: u64 = if N == 0 {
+        REFRESH_INTERVAL_MS
+    } else {
+        REFRESH_INTERVAL_MS / N as u64
+    };
+
     /// An empty schedule for an interface at `our_ip`/`prefix_len`.
     ///
     /// Preconditions: `prefix_len <= 32`; a larger value is treated as
@@ -159,6 +213,7 @@ impl<const N: usize> NeighborRefresh<N> {
             our_ip,
             netmask,
             entries: [None; N],
+            last_any_probe_ms: None,
         }
     }
 
@@ -199,10 +254,16 @@ impl<const N: usize> NeighborRefresh<N> {
     ///
     /// A neighbor is due if it was heard within [`ACTIVE_WINDOW_MS`] and
     /// was never probed, or was last probed [`REFRESH_INTERVAL_MS`] ago
-    /// or more. Does not change the schedule: call
+    /// or more, and no probe at all went out in the last
+    /// [`Self::MIN_PROBE_GAP_MS`]. Does not change the schedule: call
     /// [`probed`](Self::probed) once the request is actually handed to
     /// the NIC, so a full TX ring retries on the next poll.
     pub fn due(&self, now_ms: u64) -> Option<Probe> {
+        if let Some(t) = self.last_any_probe_ms {
+            if now_ms.saturating_sub(t) < Self::MIN_PROBE_GAP_MS {
+                return None;
+            }
+        }
         self.entries.iter().flatten().find_map(|e| {
             let live = now_ms.saturating_sub(e.last_heard_ms) < ACTIVE_WINDOW_MS;
             let stale = match e.last_probe_ms {
@@ -217,8 +278,10 @@ impl<const N: usize> NeighborRefresh<N> {
     }
 
     /// Record that the probe for `ip` was transmitted at `now_ms`.
-    /// Unknown `ip`: no effect.
+    /// Unknown `ip`: no effect on any entry, but the spacing still
+    /// counts it (a frame did go out).
     pub fn probed(&mut self, ip: [u8; IPV4_LEN], now_ms: u64) {
+        self.last_any_probe_ms = Some(now_ms);
         if let Some(e) = self.entries.iter_mut().flatten().find(|e| e.ip == ip) {
             e.last_probe_ms = Some(now_ms);
         }
@@ -255,6 +318,7 @@ mod tests {
     use super::*;
 
     const OURS: [u8; 4] = [192, 168, 50, 10];
+    const OUR_MAC: [u8; 6] = [0x6C, 0xCF, 0x39, 0, 0x40, 0x85];
     const MAC_A: [u8; 6] = [0x02, 0, 0, 0, 0, 0xA];
     const IP_A: [u8; 4] = [192, 168, 50, 102];
     const MAC_B: [u8; 6] = [0x02, 0, 0, 0, 0, 0xB];
@@ -264,53 +328,81 @@ mod tests {
         NeighborRefresh::new(OURS, 24)
     }
 
-    fn frame(mac: [u8; 6], ip: [u8; 4], ethertype: [u8; 2], version: u8) -> [u8; 34] {
+    /// An IPv4 frame from `mac`/`ip` to `dst_mac`/`dst_ip`.
+    fn frame_to(mac: [u8; 6], ip: [u8; 4], dst_mac: [u8; 6], dst_ip: [u8; 4]) -> [u8; 34] {
         let mut f = [0u8; 34];
+        f[0..6].copy_from_slice(&dst_mac);
         f[6..12].copy_from_slice(&mac);
-        f[12..14].copy_from_slice(&ethertype);
-        f[14] = version << 4 | 5;
+        f[12..14].copy_from_slice(&[0x08, 0x00]);
+        f[14] = 0x45;
         f[26..30].copy_from_slice(&ip);
+        f[30..34].copy_from_slice(&dst_ip);
         f
     }
 
+    fn sender(f: &[u8]) -> Option<([u8; 6], [u8; 4])> {
+        ipv4_sender(f, OUR_MAC, OURS)
+    }
+
     #[test]
-    fn parses_the_sender_of_an_ipv4_frame() {
-        let f = frame(MAC_A, IP_A, [0x08, 0x00], 4);
-        assert_eq!(ipv4_sender(&f), Some((MAC_A, IP_A)));
+    fn parses_the_sender_of_an_ipv4_frame_to_us() {
+        let f = frame_to(MAC_A, IP_A, OUR_MAC, OURS);
+        assert_eq!(sender(&f), Some((MAC_A, IP_A)));
     }
 
     #[test]
     fn rejects_frames_that_are_not_ipv4() {
-        assert_eq!(
-            ipv4_sender(&frame(MAC_A, IP_A, [0x08, 0x06], 4)),
-            None,
-            "ARP"
-        );
-        assert_eq!(
-            ipv4_sender(&frame(MAC_A, IP_A, [0x86, 0xDD], 6)),
-            None,
-            "IPv6"
-        );
-        assert_eq!(
-            ipv4_sender(&frame(MAC_A, IP_A, [0x08, 0x00], 6)),
-            None,
-            "bad version"
-        );
-        assert_eq!(
-            ipv4_sender(&frame(MAC_A, IP_A, [0x08, 0x00], 4)[..33]),
-            None,
-            "short"
-        );
-        assert_eq!(ipv4_sender(&[]), None, "empty");
+        let ok = frame_to(MAC_A, IP_A, OUR_MAC, OURS);
+        let mut arp = ok;
+        arp[12..14].copy_from_slice(&[0x08, 0x06]);
+        assert_eq!(sender(&arp), None, "ARP");
+        let mut v6 = ok;
+        v6[12..14].copy_from_slice(&[0x86, 0xDD]);
+        assert_eq!(sender(&v6), None, "IPv6");
+        let mut bad = ok;
+        bad[14] = 0x65;
+        assert_eq!(sender(&bad), None, "bad version");
+        assert_eq!(sender(&ok[..33]), None, "short");
+        assert_eq!(sender(&[]), None, "empty");
+    }
+
+    /// Adversarial (review of PM-77): frames not addressed to us must
+    /// not make their sender a neighbor — multicast and broadcast reach
+    /// every host, and the VF2's GMAC is promiscuous.
+    #[test]
+    fn rejects_frames_not_addressed_to_us() {
+        let other_mac = [0x02, 0, 0, 0, 0, 0xC];
+        let cases = [
+            (frame_to(MAC_A, IP_A, [0xFF; 6], OURS), "broadcast MAC"),
+            (
+                frame_to(MAC_A, IP_A, [0x01, 0, 0x5E, 0, 0, 0xFB], [224, 0, 0, 251]),
+                "mDNS multicast",
+            ),
+            (
+                frame_to(MAC_A, IP_A, other_mac, [192, 168, 50, 103]),
+                "unicast to another host (promiscuous)",
+            ),
+            (
+                frame_to(MAC_A, IP_A, OUR_MAC, [192, 168, 50, 255]),
+                "subnet broadcast IP",
+            ),
+            (
+                frame_to(MAC_A, IP_A, OUR_MAC, [192, 168, 50, 11]),
+                "another host's IP",
+            ),
+        ];
+        for (f, why) in cases {
+            assert_eq!(sender(&f), None, "{why}");
+        }
     }
 
     /// The PM-77 timeline: a ping every second for 200 s. The neighbor
-    /// is probed at once and then every 30 s, so smoltcp's 60 s entry is
+    /// is probed at once and then every 20 s, so smoltcp's 60 s entry is
     /// always refilled before it expires.
     #[test]
     fn a_live_neighbor_is_probed_at_once_then_every_interval() {
         let mut s = schedule();
-        let mut probes = [0u64; 8];
+        let mut probes = [0u64; 16];
         let mut n = 0;
         for t in (5_000..205_000).step_by(1_000) {
             assert!(s.heard(MAC_A, IP_A, t));
@@ -329,13 +421,22 @@ mod tests {
         }
         assert_eq!(
             &probes[..n],
-            &[5_000, 35_000, 65_000, 95_000, 125_000, 155_000, 185_000]
+            &[5_000, 25_000, 45_000, 65_000, 85_000, 105_000, 125_000, 145_000, 165_000, 185_000]
         );
-        // Never more than the interval between confirmations, which is
-        // well inside smoltcp's 60 s lifetime.
         assert!(probes[..n]
             .windows(2)
             .all(|w| w[1] - w[0] == REFRESH_INTERVAL_MS));
+    }
+
+    /// One lost probe (or reply) still leaves the entry refilled before
+    /// smoltcp's 60 s lifetime runs out.
+    #[test]
+    fn one_lost_probe_still_refills_in_time() {
+        const SMOLTCP_LIFETIME_MS: u64 = 60_000;
+        let refilled_at = 0;
+        let lost = refilled_at + REFRESH_INTERVAL_MS;
+        let next = lost + REFRESH_INTERVAL_MS;
+        assert!(next < refilled_at + SMOLTCP_LIFETIME_MS);
     }
 
     #[test]
@@ -380,6 +481,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn probing_an_unknown_ip_changes_no_entry_but_counts_for_spacing() {
+        let mut s = schedule();
+        s.heard(MAC_A, IP_A, 0);
+        s.probed(IP_B, 0);
+        assert_eq!(s.due(0), None, "spacing counts the frame that went out");
+        let gap = NeighborRefresh::<2>::MIN_PROBE_GAP_MS;
+        assert_eq!(
+            s.due(gap),
+            Some(Probe {
+                mac: MAC_A,
+                ip: IP_A
+            }),
+            "A untouched"
+        );
+    }
+
     /// Adversarial: everything that is not a unicast neighbor in our
     /// subnet is refused, whatever the frame claims.
     #[test]
@@ -394,8 +512,30 @@ mod tests {
         assert_eq!(s.due(0), None);
     }
 
-    /// Adversarial: a flood of spoofed senders cannot grow the table or
-    /// the probe rate; it only evicts the neighbor heard least recently.
+    /// Adversarial (review of PM-77): a flood that brings a fresh
+    /// spoofed sender on every poll, interleaved with the probes, still
+    /// gets at most N probes per interval.
+    #[test]
+    fn a_rotating_flood_cannot_raise_the_probe_rate() {
+        let mut s = schedule();
+        let mut sent = 0;
+        let mut host = 1u8;
+        for t in (0..REFRESH_INTERVAL_MS).step_by(10) {
+            host = if host >= 254 { 1 } else { host + 1 };
+            if host == 10 {
+                continue;
+            }
+            s.heard(MAC_A, [192, 168, 50, host], t);
+            if let Some(p) = s.due(t) {
+                s.probed(p.ip, t);
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 2, "N = 2 probes per interval, not one per poll");
+    }
+
+    /// Adversarial: a flood cannot grow the table; it only evicts the
+    /// neighbor heard least recently.
     #[test]
     fn a_flood_of_senders_stays_bounded() {
         let mut s = schedule();
@@ -405,21 +545,25 @@ mod tests {
             }
             s.heard(MAC_A, [192, 168, 50, host], u64::from(host));
         }
-        let mut sent = 0;
-        while let Some(p) = s.due(1_000) {
-            s.probed(p.ip, 1_000);
-            sent += 1;
+        s.heard(MAC_B, IP_B, 1_000);
+        // IP_B evicted the older of the two survivors (.199), so .200 and
+        // IP_B remain; nothing else does.
+        let gap = NeighborRefresh::<2>::MIN_PROBE_GAP_MS;
+        let mut seen = [[0u8; 4]; 4];
+        let mut n = 0;
+        let mut t = 1_000;
+        // One interval: each survivor is probed once.
+        while t < 1_000 + REFRESH_INTERVAL_MS {
+            if let Some(p) = s.due(t) {
+                s.probed(p.ip, t);
+                seen[n] = p.ip;
+                n += 1;
+            }
+            t += gap;
         }
-        assert_eq!(sent, 2, "at most N probes per interval");
-        // The two survivors are the two heard most recently.
-        s.heard(MAC_B, IP_B, 1_001);
-        assert_eq!(
-            s.due(1_001),
-            Some(Probe {
-                mac: MAC_B,
-                ip: IP_B
-            })
-        );
+        assert_eq!(n, 2);
+        assert!(seen[..n].contains(&IP_B));
+        assert!(seen[..n].contains(&[192, 168, 50, 200]));
     }
 
     #[test]

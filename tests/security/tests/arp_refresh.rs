@@ -7,7 +7,7 @@
 //! smoltcp 0.11 forgets a neighbor 60 s after learning it and drops the
 //! packet that finds the entry expired; on the VF2 that was one lost
 //! ping out of 80. The driver now re-confirms every neighbor that sends
-//! it IPv4 traffic: at once, then every 30 s, so the entry is always
+//! it IPv4 traffic: at once, then every 20 s, so the entry is always
 //! refilled before it expires. The schedule itself is host-tested in
 //! `wari_net_wire::neighbor`; this test checks the glue end to end on
 //! the wire:
@@ -20,7 +20,7 @@
 //! - The host answers it with an ARP reply to the guest, which is what
 //!   refills smoltcp's cache.
 //!
-//! The 30 s cadence and the expiry itself are not waited for here (a
+//! The 20 s cadence and the expiry itself are not waited for here (a
 //! 60 s QEMU run per test); they are covered by the host tests and by
 //! the VF2 run with `ping -c 200`.
 

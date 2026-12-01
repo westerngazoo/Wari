@@ -26,7 +26,8 @@ pub const NEIGHBORS: usize = 4;
 pub type Schedule = NeighborRefresh<NEIGHBORS>;
 
 /// A `Device` that behaves exactly like `inner`, except that the sender
-/// of every received frame is recorded in `schedule` first.
+/// of every received IPv4 frame addressed to `our_mac`/`our_ip` is
+/// recorded in `schedule` first.
 ///
 /// The frame reaches smoltcp unchanged; this adapter only reads it.
 pub struct Observed<'d, D: Device> {
@@ -36,6 +37,10 @@ pub struct Observed<'d, D: Device> {
     pub schedule: &'d mut Schedule,
     /// The poll's clock, the same one smoltcp sees.
     pub now_ms: u64,
+    /// Our interface MAC: only frames sent to it count.
+    pub our_mac: [u8; MAC_LEN],
+    /// Our interface IP: only frames sent to it count.
+    pub our_ip: [u8; IPV4_LEN],
 }
 
 impl<'d, D: Device> Device for Observed<'d, D> {
@@ -54,6 +59,8 @@ impl<'d, D: Device> Device for Observed<'d, D> {
             inner: rx,
             schedule: self.schedule,
             now_ms: self.now_ms,
+            our_mac: self.our_mac,
+            our_ip: self.our_ip,
         };
         Some((rx, tx))
     }
@@ -72,6 +79,8 @@ pub struct ObservedRx<'a, R: RxToken> {
     inner: R,
     schedule: &'a mut Schedule,
     now_ms: u64,
+    our_mac: [u8; MAC_LEN],
+    our_ip: [u8; IPV4_LEN],
 }
 
 impl<'a, R: RxToken> RxToken for ObservedRx<'a, R> {
@@ -83,9 +92,11 @@ impl<'a, R: RxToken> RxToken for ObservedRx<'a, R> {
             inner,
             schedule,
             now_ms,
+            our_mac,
+            our_ip,
         } = self;
         inner.consume(|frame| {
-            if let Some((mac, ip)) = ipv4_sender(frame) {
+            if let Some((mac, ip)) = ipv4_sender(frame, our_mac, our_ip) {
                 schedule.heard(mac, ip, now_ms);
             }
             f(frame)
