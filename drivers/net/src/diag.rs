@@ -37,17 +37,7 @@
 
 #![cfg(feature = "net-diag")]
 
-// Same import-module + link-name shape as the main lib.rs extern
-// block at lines 175-200. The signed-wasm tool cross-checks each
-// import against the manifest; default `extern "C"` gives an
-// `env::` module which would fail signing.
-#[link(wasm_import_module = "wari")]
-extern "C" {
-    #[link_name = "net_mmio_read32"]
-    fn wari_net_mmio_read32(addr: u32) -> u32;
-    #[link_name = "drv_log_u32"]
-    fn wari_drv_log_u32(tag: u32, val: u32) -> i32;
-}
+use crate::host;
 
 // ── DWMAC v5.20 register offsets (databook §10) ─────────────────
 //
@@ -134,13 +124,12 @@ const T_ND_ST: u32 = tag(b'N', b'D', b'_', b'S'); // DMA_CH0_STATUS
 const SNAP_EVERY: u32 = 32768;
 
 /// Per-call counter. Wraps at 2^32 (~12 hours at 100k polls/sec).
-/// SAFETY: INV-1 single-hart — only `maybe_snapshot` reads/writes
-/// this from the driver-side. Bumped under an inlined wrapping
-/// add; no aliasing.
+/// INV-32: one export at a time; only `maybe_snapshot` reads/writes
+/// it. Bumped under an inlined wrapping add; no aliasing.
 static mut POLL_COUNTER: u32 = 0;
 
 /// One-shot guard for the deep-dump fired on the very first frame.
-/// SAFETY: same — INV-1 single-hart.
+/// INV-32: one export at a time; only `note_first_frame` touches it.
 static mut FIRST_FRAME_SEEN: bool = false;
 
 // ── Public API ──────────────────────────────────────────────────
@@ -150,12 +139,8 @@ static mut FIRST_FRAME_SEEN: bool = false;
 /// pattern doesn't show up at 25 call sites.
 #[inline]
 fn read_log(gmac_base: u32, offset: u32, tag: u32) {
-    // SAFETY: extern host fn. Both addresses are cap-checked
-    // kernel-side via `is_net_mmio_addr`; the validator window
-    // covers the full `[0x16030000, 0x16050000)` range, so any
-    // `offset < 0x10000` against either GMAC base is allowed.
-    let v = unsafe { wari_net_mmio_read32(gmac_base + offset) };
-    let _ = unsafe { wari_drv_log_u32(tag, v) };
+    let v = host::net_mmio_read32(gmac_base + offset);
+    let _ = host::drv_log_u32(tag, v);
 }
 
 /// Deep-dump fired once at end of `driver_start` after the MAC is up
@@ -163,8 +148,7 @@ fn read_log(gmac_base: u32, offset: u32, tag: u32) {
 /// MAC_VERSION (only meaningful at boot — confirms the right IP block
 /// is responding).
 pub fn boot_dump(gmac_base: u32) {
-    // SAFETY: extern host fn, no preconditions.
-    let _ = unsafe { wari_drv_log_u32(T_BOOT, 0xB007_0000) };
+    let _ = host::drv_log_u32(T_BOOT, 0xB007_0000);
     read_log(gmac_base, MAC_VERSION, T_NM_V);
     read_log(gmac_base, MAC_CONFIGURATION, T_NM_C);
     read_log(gmac_base, MAC_PACKET_FILTER, T_NM_F);
@@ -184,7 +168,7 @@ pub fn boot_dump(gmac_base: u32) {
     read_log(gmac_base, DMA_CH0_CUR_RXBUF, T_ND_CB);
     read_log(gmac_base, DMA_CH0_STATUS, T_ND_ST);
     // Sentinel matching the header — easier to grep "Ndg.B" pair.
-    let _ = unsafe { wari_drv_log_u32(T_BOOT, 0xB007_FFFF) };
+    let _ = host::drv_log_u32(T_BOOT, 0xB007_FFFF);
 }
 
 /// Called once at the top of `receive()`. Returns immediately on
@@ -194,8 +178,8 @@ pub fn boot_dump(gmac_base: u32) {
 /// Total cost on hot path: one `static mut` increment + a single
 /// modulo check. The MMIO reads only happen on the dump tick.
 pub fn maybe_snapshot(gmac_base: u32) {
-    // SAFETY: INV-1 single-hart. POLL_COUNTER has only one accessor
-    // (this function); no aliasing possible.
+    // SAFETY: INV-32 (one export at a time). POLL_COUNTER has only
+    // one accessor (this function); no aliasing possible.
     let n = unsafe {
         POLL_COUNTER = POLL_COUNTER.wrapping_add(1);
         POLL_COUNTER
@@ -204,8 +188,7 @@ pub fn maybe_snapshot(gmac_base: u32) {
         return;
     }
     let snap_no = n / SNAP_EVERY;
-    // SAFETY: extern host fn.
-    let _ = unsafe { wari_drv_log_u32(T_SNAP, snap_no) };
+    let _ = host::drv_log_u32(T_SNAP, snap_no);
 
     read_log(gmac_base, MAC_CONFIGURATION, T_NM_C);
     read_log(gmac_base, MAC_PACKET_FILTER, T_NM_F);
@@ -235,14 +218,16 @@ pub fn maybe_snapshot(gmac_base: u32) {
 /// transition from "0 frames" to "1 frame seen." Subsequent frames
 /// rely on `maybe_snapshot` cadence.
 pub fn note_first_frame(gmac_base: u32, slot: u32) {
-    // SAFETY: INV-1 single-hart.
+    // SAFETY: INV-32 (one export at a time); this function is
+    // FIRST_FRAME_SEEN's only accessor.
     let already = unsafe { FIRST_FRAME_SEEN };
     if already {
         return;
     }
+    // SAFETY: INV-32, as above.
     unsafe {
         FIRST_FRAME_SEEN = true;
     }
-    let _ = unsafe { wari_drv_log_u32(T_FRST, slot) };
+    let _ = host::drv_log_u32(T_FRST, slot);
     boot_dump(gmac_base);
 }
