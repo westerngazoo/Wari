@@ -61,6 +61,7 @@ compile_error!("wari-driver-net requires --features qemu or --features vf2.");
 #[cfg(all(feature = "qemu", feature = "vf2"))]
 compile_error!("wari-driver-net accepts only one of --features qemu / vf2.");
 
+mod arp_refresh;
 #[cfg(feature = "net-diag")]
 mod diag;
 
@@ -1089,6 +1090,7 @@ mod nic_iface {
     use smoltcp::time::Instant;
     use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
+    use super::arp_refresh::{self, Observed, Schedule};
     #[cfg(feature = "qemu")]
     use super::phy::NicDevice;
     #[cfg(feature = "vf2")]
@@ -1118,6 +1120,9 @@ mod nic_iface {
     static mut INTERFACE: Option<Interface> = None;
     static mut DEVICE: NicDevice = NicDevice::new();
     static mut SOCKETS: Option<SocketSet<'static>> = None;
+    /// Neighbors kept alive by ARP re-confirmation (PM-77); see
+    /// `arp_refresh`. Same lifetime and owner as `INTERFACE`.
+    static mut NEIGHBORS: Schedule = Schedule::new(IP_OCTETS, IP_PREFIX_LEN);
     static mut SOCKETS_STORAGE: [SocketStorage<'static>; SOCKET_BACKING_LEN] =
         [const { SocketStorage::EMPTY }; SOCKET_BACKING_LEN];
 
@@ -1418,7 +1423,9 @@ mod nic_iface {
     /// Returns `true` if any state changed (incoming packet
     /// processed, outgoing packet emitted, ARP entry updated).
     pub fn poll(timestamp_ms: u64) -> bool {
-        // SAFETY: single-thread driver; INV-1 generalized.
+        // SAFETY: single-thread driver; INV-1 generalized, INV-14
+        // (INTERFACE, SOCKETS, DEVICE and NEIGHBORS are boot singletons
+        // owned by this poll; nothing else holds a reference across it).
         unsafe {
             let iface = match &mut *addr_of_mut!(INTERFACE) {
                 Some(i) => i,
@@ -1431,7 +1438,28 @@ mod nic_iface {
             let device = addr_of_mut!(DEVICE)
                 .as_mut()
                 .expect("DEVICE static is non-null");
-            iface.poll(Instant::from_millis(timestamp_ms as i64), device, sockets)
+            let schedule = &mut *addr_of_mut!(NEIGHBORS);
+            let mut observed = Observed {
+                inner: device,
+                schedule,
+                now_ms: timestamp_ms,
+            };
+            let changed =
+                iface.poll(Instant::from_millis(timestamp_ms as i64), &mut observed, sockets);
+            // Re-confirm a live neighbor before smoltcp's 60 s cache
+            // entry expires; its ARP reply refills the entry on a later
+            // poll (PM-77).
+            // Irrefutable while only `medium-ethernet` is enabled; a new
+            // medium makes this a compile error, not a silent skip.
+            let HardwareAddress::Ethernet(EthernetAddress(mac)) = iface.hardware_addr();
+            let probed = arp_refresh::send_due_probe(
+                observed.inner,
+                observed.schedule,
+                mac,
+                IP_OCTETS,
+                timestamp_ms,
+            );
+            changed || probed
         }
     }
 }
