@@ -908,7 +908,7 @@ fn populate_rx() -> Result<(), ()> {
     // call below) acts as the memory barrier the spec requires.
     write_u16_le(rx_avail_off + 2, RX_BUF_COUNT as u16);
 
-    // SAFETY: single-threaded driver context, INV-1 covers exclusivity.
+    // SAFETY: INV-32 (one export at a time touches driver state).
     unsafe {
         RX_AVAIL_NEXT = RX_BUF_COUNT as u16;
     }
@@ -1378,9 +1378,10 @@ mod nic_iface {
     pub fn init(mac: [u8; 6]) -> Result<(), ()> {
         let hwaddr = EthernetAddress::from_bytes(&mac);
         let config = Config::new(HardwareAddress::Ethernet(hwaddr));
-        // SAFETY: `_start` runs once at boot; INV-32 — this static-mut access happens before any
-        // poll. `addr_of_mut!(DEVICE).as_mut()` is sound because
-        // DEVICE is a valid initialized static.
+        // SAFETY: `_start` runs once at boot; INV-32 — this
+        // static-mut access happens before any poll.
+        // `addr_of_mut!(DEVICE).as_mut()` is sound because DEVICE is
+        // a valid initialized static.
         let mut iface = unsafe {
             Interface::new(
                 config,
@@ -1895,7 +1896,7 @@ pub mod vf2_phy {
             // and if RBU is asserted clear it and re-ring the tail
             // doorbell to resume the channel.
             //
-            // SAFETY: single-threaded driver (INV-1); statics below are
+            // SAFETY: INV-32 (one export at a time); statics below are
             // written only here.
             unsafe {
                 vf2_state::EMPTY_POLLS = vf2_state::EMPTY_POLLS.wrapping_add(1);
@@ -2131,9 +2132,9 @@ pub mod vf2_phy {
     ///
     /// Called only from the RX watchdog when the poll found no frame, so
     /// no smoltcp `RxToken` is outstanding and rewriting the whole ring is
-    /// safe (INV-1 single-threaded; nothing is mid-consume).
+    /// safe (INV-32: one export at a time; nothing is mid-consume).
     fn vf2_rx_channel_recover() {
-        // SAFETY: INV-1 single-threaded driver; the RX ring is not being
+        // SAFETY: INV-32 (one export at a time); the RX ring is not being
         // walked by software here. Every MMIO write and ring operation
         // is a fenced host fn (`fence w,o` before the device write), so
         // the kernel's descriptor stores precede the SR/tail writes.

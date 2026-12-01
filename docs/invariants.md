@@ -720,8 +720,9 @@ kernel UB.
 **Enforcement.** `wasm32-unknown-unknown` without the `atomics` /
 shared-memory features has one thread. The kernel enters a driver only
 through its INV-14 handle, which is never entered reentrantly. Inside
-the driver, `static mut` is reached through `addr_of_mut!` and the
-`&mut` does not outlive the export call.
+the driver, no `&mut` to a static outlives the export call that made
+it (most accesses go through `addr_of_mut!`; plain assignments to
+index statics such as `RX_AVAIL_NEXT` are single statements).
 
 **When this breaks**: the driver moves to U-mode (ADR-004 step 6) —
 still one instance per process, but the rule must then be restated for
@@ -800,11 +801,11 @@ replaced.
 > (`tier2_uart::write`; `tier2_net::poll` and the `socket_*` calls)
 > takes `&mut` to that static and relies on INV-1 (single hart) for
 > exclusivity. **No path that runs while a driver export is executing
-> calls back into any Tier-2 handle**: the host functions given to
-> Tier-2 drivers (`runtime/host_fns.rs`), the interrupt path
-> (`trap.rs` → `mmio/plic.rs`) and the kernel console (`kputc.rs`,
-> raw UART MMIO, never the Tier-2 UART) do not name `tier2_uart`,
-> `tier2_net` or the scheduler.
+> enters any Tier-2 handle or the scheduler**: not the host functions
+> given to Tier-2 drivers (`runtime/host_fns.rs` and the `cap` code
+> they call), not the interrupt path (`trap.rs` → `mmio/plic.rs`), and
+> not the kernel console (`kputc.rs`, raw UART MMIO, never the Tier-2
+> UART).
 
 **Why the no-reentry clause is part of the invariant.** INV-1 rules
 out a second hart, not a second caller on the same hart. If a host
@@ -812,16 +813,26 @@ function, an interrupt handler or `kprintln!` called into a Tier-2
 handle while that driver's export was running, the kernel would hold
 two `&mut` to the same `Store` — undefined behaviour in the kernel,
 reachable from whatever the driver or the device does. Today no such
-path exists (checked: host functions reach only `cap`, `error`,
-`validate` and `mmio::dma_mem`; the IRQ path only the UART, the PLIC
-and SBI reset); the clause makes keeping it that way a rule.
+path exists, with one guarded exception. A driver's `cap_revoke` and
+`cap_delete` imports run the INV-26 drain
+(`cap::syscall::close_capless_sockets`), which closes sockets *in the
+net driver* through `tier2_net::socket_close`; the drain returns
+without doing anything when the caller is a Tier-2 driver, so a
+driver's capless sockets are closed by the next drain from Tier-1 or
+from tenant teardown instead. Every other host-function path reaches
+only `cap` bookkeeping, `error`, `validate`, `board` and
+`mmio::dma_mem`. The interrupt path reaches the UART, the PLIC, SBI
+reset and the notification pool (`cap::object_pools`, signalled from
+the IRQ); the latter is INV-1's known exposure, not a Tier-2 handle.
+The clause makes keeping it that way a rule.
 
 **Enforcement.** `install` is `unsafe` with a one-call contract.
-Single accessor per handle (`tier2_net_slot`, the `TIER2_UART`
-accesses in `tier2_uart.rs`). Source tripwire:
+Single accessor per handle (`tier2_net_slot` for every `TIER2_NET`
+access; the `TIER2_UART` accesses in `tier2_uart.rs`). The Tier-2
+guard at the top of `close_capless_sockets`. Source tripwire:
 `tests/security/tests/tier2_no_reentry.rs` fails if the host-function,
-interrupt or console modules start naming a Tier-2 handle or the
-scheduler.
+`cap`, interrupt or console modules start naming a Tier-2 handle or
+the scheduler, or if that guard disappears.
 
 **Consequence**: the WASI `fd_write` host fn (Tier-1) and the Tier-1
 socket syscalls reach the singletons without locks; cross-tier
