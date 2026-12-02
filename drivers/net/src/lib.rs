@@ -10,7 +10,7 @@
 //!
 //! - VirtIO MMIO transport discovery (magic + version + device id)
 //! - Status-bit handshake per VirtIO 1.2 §3.1.1:
-//!     reset → ACK → DRIVER → FEATURES_OK → DRIVER_OK
+//!   reset → ACK → DRIVER → FEATURES_OK → DRIVER_OK
 //! - Feature negotiation: accept `VIRTIO_F_VERSION_1` + `VIRTIO_NET_F_MAC`,
 //!   reject everything else
 //! - Read MAC from device config space (offset 0x100) per VirtIO 1.2 §5.1.4
@@ -64,6 +64,7 @@ compile_error!("wari-driver-net accepts only one of --features qemu / vf2.");
 mod arp_refresh;
 #[cfg(feature = "net-diag")]
 mod diag;
+mod host;
 
 /// Embedded build-number tag — the kernel's `build.rs` greps the
 /// signed wasm for this string and refuses to compile if it doesn't
@@ -189,106 +190,6 @@ const VIRTIO_NET_F_MAC: u32 = 5;
 /// by every modern (version=2) driver.
 const VIRTIO_F_VERSION_1: u32 = 32;
 
-// ── Host-function imports ────────────────────────────────────────
-
-#[link(wasm_import_module = "wari")]
-extern "C" {
-    /// Cap-gated NIC register write. Returns 0 on success.
-    #[link_name = "net_mmio_write32"]
-    fn wari_net_mmio_write32(addr: u32, val: u32) -> i32;
-
-    /// Cap-gated NIC register read. Returns `u32::MAX` on
-    /// permission / out-of-range failure.
-    #[link_name = "net_mmio_read32"]
-    fn wari_net_mmio_read32(addr: u32) -> u32;
-
-    /// Driver → kernel signaling: "I finished VirtIO init, my MAC
-    /// is (mac_low, mac_high)." See `cap::syscall::nic_set_mac_impl`.
-    /// Returns 0 on success, negative errno on failure.
-    #[link_name = "nic_set_mac"]
-    fn wari_nic_set_mac(mac_low: u32, mac_high: u32) -> i32;
-
-    /// PR Phase-1c-2 — diagnostic line. Driver passes a tag word
-    /// + a value; kernel formats both onto COM7. Use sparingly:
-    /// boot-time register dumps, milestone markers. Returns 0.
-    #[link_name = "drv_log_u32"]
-    fn wari_drv_log_u32(tag: u32, val: u32) -> i32;
-
-    /// Hot-path diagnostic line. Identical wire contract to
-    /// `drv_log_u32`, but kernel-side the print compiles out unless
-    /// the `debug-kernel` feature is on — safe to call per frame.
-    /// The RX/TX per-event tags (dPrb / rXFr / rXTl / rXCn / rXCe /
-    /// rXDr / tXTr) go through this: on a production `kernel-vf2`
-    /// build, always-on `drv_log_u32` cost ~3.6 ms of blocking
-    /// 115200-baud UART per line — ~14 ms per received frame —
-    /// capping RX service at ~70 frames/s and showing up as a hard
-    /// 11 ms ping-RTT floor plus ring-overflow packet loss under
-    /// LAN broadcast bursts. See docs/diagnostic-tags.md.
-    /// (QEMU builds pin this via `qemu_keep_imports` so both
-    /// platform wasms request the same manifest import set.)
-    #[link_name = "drv_trace_u32"]
-    fn wari_drv_trace_u32(tag: u32, val: u32) -> i32;
-
-    #[allow(dead_code)]
-    #[link_name = "notification_wait"]
-    fn wari_notification_wait(slot: u32) -> i32;
-
-    #[allow(dead_code)]
-    #[link_name = "notification_ack"]
-    fn wari_notification_ack(slot: u32) -> i32;
-
-    /// Driver → kernel: bind a virtqueue to the NIC. The driver
-    /// passes the lin-mem offsets of its available and used rings;
-    /// the descriptor table is the kernel's (INV-25) and never
-    /// appears in this module's memory. The kernel translates the
-    /// offsets and writes the VirtIO MMIO queue config registers.
-    /// PR Net-4c host fn.
-    #[link_name = "nic_attach_queue"]
-    fn wari_nic_attach_queue(queue_idx: u32, avail_off: u32, used_off: u32, queue_size: u32)
-        -> i32;
-
-    /// Kick the device's QueueNotify register for `queue_idx`
-    /// (0 = rx, 1 = tx) after the driver has updated the available
-    /// ring. PR Net-4d host fn.
-    #[link_name = "nic_queue_notify"]
-    fn wari_nic_queue_notify(queue_idx: u32) -> i32;
-
-    /// Aim descriptor `idx` of ring `ring` (`RING_RX` / `RING_TX`)
-    /// at `[buf_off, buf_off + len)` of this module's linear memory.
-    /// The kernel validates the span against our memory and writes
-    /// the whole descriptor — address, length, direction — into a
-    /// table it keeps in its own memory; the driver never forms a
-    /// physical address and cannot store to a descriptor (ADR-002
-    /// step 1, INV-25). Returns 0, or
-    /// `HOST_E_INVAL` / E_PERM / E_NOMEM with nothing written.
-    #[link_name = "nic_dma_set_buf"]
-    fn wari_nic_dma_set_buf(ring: u32, idx: u32, buf_off: u32, len: u32) -> i32;
-
-    /// DWMAC4 (vf2): store descriptor `idx`'s status word (RDES3 /
-    /// TDES3) as 4 bytes at `out_off` in this module's memory. The
-    /// descriptor itself stays in kernel memory. Returns 0, or
-    /// `HOST_E_INVAL` / E_PERM / E_NOMEM with nothing written.
-    #[link_name = "nic_dma_status"]
-    fn wari_nic_dma_status(ring: u32, idx: u32, out_off: u32) -> i32;
-
-    /// DWMAC4 (vf2): have the kernel claim ring `ring` (16 cleared
-    /// descriptors in its own memory) and point the stopped channel
-    /// at it — list address, ring length, receive buffer size.
-    #[link_name = "nic_attach_ring"]
-    fn wari_nic_attach_ring(ring: u32) -> i32;
-
-    /// DWMAC4 (vf2): set ring `ring`'s tail pointer to descriptor
-    /// `idx` (`idx == 16` = end of the ring), ordered after every
-    /// earlier descriptor store.
-    #[link_name = "nic_ring_kick"]
-    fn wari_nic_ring_kick(ring: u32, idx: u32) -> i32;
-
-    /// DWMAC4 (vf2): re-point ring `ring`'s stopped channel at the
-    /// head of its ring (receive-wedge recovery).
-    #[link_name = "nic_ring_rewind"]
-    fn wari_nic_ring_rewind(ring: u32) -> i32;
-}
-
 /// Ring ids for `nic_dma_set_buf`: VirtIO-net §5.1.6.1 numbers
 /// receiveq[0] as queue 0 and transmitq[0] as queue 1, and the GMAC
 /// path keeps the same ids.
@@ -377,9 +278,11 @@ static mut TX_USED: UsedRing = UsedRing {
 ///
 /// `queue_idx`: 0 = rx, 1 = tx (VirtIO-net §5.1.6.1 convention).
 fn attach_queue(queue_idx: u32, avail_off: u32, used_off: u32) -> Result<(), ()> {
-    // SAFETY: extern host-fn call. Kernel does cap check + bounds
-    // check on the offsets, then writes VirtIO MMIO queue regs.
-    let r = unsafe { wari_nic_attach_queue(queue_idx, avail_off, used_off, QUEUE_SIZE) };
+    // SAFETY: INV-25, INV-32. Callers pass the offsets of the
+    // `RX_AVAIL`/`RX_USED` or `TX_AVAIL`/`TX_USED` statics, dedicated to
+    // this queue for the driver's lifetime and only ever touched
+    // through raw pointers once the device owns them.
+    let r = unsafe { host::nic_attach_queue(queue_idx, avail_off, used_off, QUEUE_SIZE) };
     if r == 0 {
         Ok(())
     } else {
@@ -406,8 +309,10 @@ const RX_BUF_COUNT: usize = QUEUE_SIZE as usize;
 #[allow(dead_code)]
 const VIRTIO_NET_HDR_LEN: usize = 12;
 
+/// One Ethernet frame plus its VirtIO-net header, 8-byte aligned.
 #[repr(C, align(8))]
 pub struct PacketBuffer {
+    /// The frame bytes.
     pub bytes: [u8; ETH_FRAME_MAX],
 }
 
@@ -508,62 +413,81 @@ fn vf2_inv25_self_check() -> Result<(), ()> {
     const SYSCRG_GMAC1_CLK: u32 = 0x1302_0184;
 
     let mem_end = (core::arch::wasm32::memory_size::<0>() * WASM_PAGE) as u32;
-    // SAFETY: addr-of on module statics; extern host fns. A refused
-    // call writes nothing.
-    let checks: [(u32, i32); 13] = unsafe {
-        let buf0 = core::ptr::addr_of!(VF2_RX_BUFS.bufs[0]) as u32;
-        let buf1 = core::ptr::addr_of!(VF2_RX_BUFS.bufs[1]) as u32;
-        let base = plat::NIC_BASE;
-        [
-            (
-                TAG_DMA_OOB,
-                wari_nic_dma_set_buf(RING_RX, 1, mem_end, VF2_RBSZ),
-            ),
-            (
-                TAG_DMA_LEN,
-                wari_nic_dma_set_buf(RING_RX, 1, mem_end - 64, VF2_RBSZ),
-            ),
-            (TAG_DMA_BSZ, wari_nic_dma_set_buf(RING_RX, 1, buf1, 2048)),
-            (
-                TAG_DMA_ALIGN,
-                wari_nic_dma_set_buf(RING_RX, 1, buf1 + 4, VF2_RBSZ),
-            ),
-            (
-                TAG_DMA_OWN,
-                wari_nic_dma_set_buf(RING_RX, 0, buf0, VF2_RBSZ),
-            ),
-            (TAG_DMA_LIST, wari_net_mmio_write32(base + RX_LIST_LO, buf0)),
-            (
-                TAG_DMA_RBSZ,
-                wari_net_mmio_write32(base + RX_CONTROL, RX_CONTROL_RBSZ_2048),
-            ),
-            (
-                TAG_DMA_DSL,
-                wari_net_mmio_write32(base + CH0_CONTROL_DSL1.0, CH0_CONTROL_DSL1.1),
-            ),
-            (
-                TAG_DMA_TSO,
-                wari_net_mmio_write32(base + TX_CONTROL_TSO.0, TX_CONTROL_TSO.1),
-            ),
-            (
-                TAG_DMA_RESET,
-                wari_net_mmio_write32(base + DMA_MODE_SWR.0, DMA_MODE_SWR.1),
-            ),
-            (
-                TAG_DMA_CLOCK,
-                wari_net_mmio_write32(SYSCRG_GMAC1_CLK, wari_net_mmio_read32(SYSCRG_GMAC1_CLK)),
-            ),
-            (
-                TAG_DMA_KICK,
-                wari_nic_ring_kick(RING_RX, VF2_RING_LEN as u32 + 1),
-            ),
-            (TAG_DMA_REATTACH, wari_nic_attach_ring(RING_RX)),
-        ]
+    // SAFETY: INV-32. Raw addresses of this module's buffer static,
+    // taken without forming a reference; nothing else touches it
+    // during this export.
+    let (buf0, buf1) = unsafe {
+        (
+            core::ptr::addr_of!(VF2_RX_BUFS.bufs[0]) as u32,
+            core::ptr::addr_of!(VF2_RX_BUFS.bufs[1]) as u32,
+        )
     };
+    let base = plat::NIC_BASE;
+    // A refused call writes nothing (see `host`).
+    //
+    // SAFETY (each `nic_dma_set_buf` below): INV-25. These are the
+    // self-check's deliberately invalid hand-offs; the kernel must
+    // refuse every one, and if it accepts any, bring-up aborts before
+    // the DMA engine starts, so the device never touches the span.
+    let checks: [(u32, i32); 13] = [
+        (
+            TAG_DMA_OOB,
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, mem_end, VF2_RBSZ) },
+        ),
+        (
+            TAG_DMA_LEN,
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, mem_end - 64, VF2_RBSZ) },
+        ),
+        (
+            TAG_DMA_BSZ,
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, buf1, 2048) },
+        ),
+        (
+            TAG_DMA_ALIGN,
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 1, buf1 + 4, VF2_RBSZ) },
+        ),
+        (
+            TAG_DMA_OWN,
+            // SAFETY: INV-25 self-check; refused, or bring-up aborts.
+            unsafe { host::nic_dma_set_buf(RING_RX, 0, buf0, VF2_RBSZ) },
+        ),
+        (
+            TAG_DMA_LIST,
+            host::net_mmio_write32(base + RX_LIST_LO, buf0),
+        ),
+        (
+            TAG_DMA_RBSZ,
+            host::net_mmio_write32(base + RX_CONTROL, RX_CONTROL_RBSZ_2048),
+        ),
+        (
+            TAG_DMA_DSL,
+            host::net_mmio_write32(base + CH0_CONTROL_DSL1.0, CH0_CONTROL_DSL1.1),
+        ),
+        (
+            TAG_DMA_TSO,
+            host::net_mmio_write32(base + TX_CONTROL_TSO.0, TX_CONTROL_TSO.1),
+        ),
+        (
+            TAG_DMA_RESET,
+            host::net_mmio_write32(base + DMA_MODE_SWR.0, DMA_MODE_SWR.1),
+        ),
+        (
+            TAG_DMA_CLOCK,
+            host::net_mmio_write32(SYSCRG_GMAC1_CLK, host::net_mmio_read32(SYSCRG_GMAC1_CLK)),
+        ),
+        (
+            TAG_DMA_KICK,
+            host::nic_ring_kick(RING_RX, VF2_RING_LEN as u32 + 1),
+        ),
+        (TAG_DMA_REATTACH, host::nic_attach_ring(RING_RX)),
+    ];
     let mut held = true;
     for (tag, rc) in checks {
-        // SAFETY: extern host fn (log only).
-        let _ = unsafe { wari_drv_log_u32(tag, rc as u32) };
+        let _ = host::drv_log_u32(tag, rc as u32);
         held &= rc == HOST_E_INVAL;
     }
     if held {
@@ -582,16 +506,16 @@ fn vf2_inv25_self_check() -> Result<(), ()> {
 /// (the build-155..160 stall was a non-volatile read of OWN).
 #[cfg(feature = "vf2")]
 fn vf2_desc_status(ring: u32, idx: usize) -> u32 {
-    let out = core::ptr::addr_of_mut!(VF2_STATUS_OUT);
-    // SAFETY: extern host fn; on success the kernel has written the 4
-    // bytes at `out`, a static of this module (INV-32: one export at a
-    // time touches it, no concurrent reader).
-    unsafe {
-        if wari_nic_dma_status(ring, idx as u32, out as u32) != 0 {
-            return VF2_STATUS_REFUSED;
-        }
-        core::ptr::read_volatile(out)
+    // SAFETY: INV-32. One export at a time touches `VF2_STATUS_OUT`
+    // and no other reference to it is live; this one ends with the
+    // function.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(VF2_STATUS_OUT) };
+    if host::nic_dma_status(ring, idx as u32, out) != 0 {
+        return VF2_STATUS_REFUSED;
     }
+    // SAFETY: INV-32. `out` is a live, aligned `&mut u32` to this
+    // module's static, which the kernel has just written.
+    unsafe { core::ptr::read_volatile(out) }
 }
 
 /// PR Phase-1c-7 — TX buffer pool for the vf2 GMAC0 path. Mirrors
@@ -603,9 +527,11 @@ fn vf2_desc_status(ring: u32, idx: usize) -> u32 {
 #[cfg(feature = "vf2")]
 #[repr(C, align(64))]
 pub struct VF2TxBuffers {
+    /// One buffer per TX descriptor.
     pub bufs: [[u8; 1536]; 16],
 }
 
+/// The TX buffer pool (see [`VF2TxBuffers`]).
 #[cfg(feature = "vf2")]
 #[no_mangle]
 pub static mut VF2_TX_BUFS: VF2TxBuffers = VF2TxBuffers {
@@ -650,11 +576,17 @@ pub mod vf2_state {
     // family. If `StCc` stays at zero after 30s of ping you know
     // smoltcp isn't consuming — without the per-packet log spam that
     // builds 107..114 needed to chase the same question.
+    /// `receive()` calls (`StRc`).
     pub static mut C_RECEIVE_CALLS: u32 = 0;
+    /// Frames found in the RX ring (`StRf`).
     pub static mut C_FRAMES_FOUND: u32 = 0;
+    /// RX tokens consumed by smoltcp (`StCc`).
     pub static mut C_CONSUME_CALLS: u32 = 0;
+    /// RX tokens dropped (`StDc`).
     pub static mut C_DROP_CALLS: u32 = 0;
+    /// RX descriptor re-arms (`StRa`).
     pub static mut C_REARM_CALLS: u32 = 0;
+    /// Frames handed to the TX ring (`StTx`).
     pub static mut C_TX_SENT: u32 = 0;
     /// Descriptors rejected by the RX validity gate (bad length, not
     /// a last-descriptor, context, or errored writeback).
@@ -707,9 +639,11 @@ pub mod vf2_state {
 #[cfg(feature = "vf2")]
 #[repr(C, align(64))]
 pub struct VF2RxBuffers {
+    /// One buffer per RX descriptor.
     pub bufs: [[u8; 1536]; 16],
 }
 
+/// The RX buffer pool (see [`VF2RxBuffers`]).
 #[cfg(feature = "vf2")]
 #[no_mangle]
 pub static mut VF2_RX_BUFS: VF2RxBuffers = VF2RxBuffers {
@@ -835,9 +769,10 @@ fn tx_in_flight() -> bool {
 /// Write a 16-bit little-endian value to a lin-mem offset.
 fn write_u16_le(off: u32, val: u16) {
     let p = off as *mut u8;
-    // SAFETY: caller passes a valid offset within our lin-mem;
-    // wasmi traps on OOB. Two byte stores compile to a single
-    // wasm i32.store16.
+    // SAFETY: INV-32. Callers pass an offset inside one of this
+    // module's VirtIO ring statics, which no reference aliases (one
+    // export at a time); wasm bounds-checks the store regardless. Two
+    // byte stores compile to a single wasm i32.store16.
     unsafe {
         p.write(val as u8);
         p.add(1).write((val >> 8) as u8);
@@ -847,14 +782,14 @@ fn write_u16_le(off: u32, val: u16) {
 #[allow(dead_code)]
 fn read_u16_le(off: u32) -> u16 {
     let p = off as *const u8;
-    // SAFETY: same as write_u16_le.
+    // SAFETY: INV-32, as `write_u16_le`.
     unsafe { p.read() as u16 | ((p.add(1).read() as u16) << 8) }
 }
 
 #[allow(dead_code)]
 fn read_u32_le(off: u32) -> u32 {
     let p = off as *const u8;
-    // SAFETY: same as write_u16_le.
+    // SAFETY: INV-32, as `write_u16_le`.
     unsafe {
         p.read() as u32
             | ((p.add(1).read() as u32) << 8)
@@ -876,9 +811,8 @@ fn read_u32_le(off: u32) -> u32 {
 fn populate_rx() -> Result<(), ()> {
     // Offsets in lin-mem.
     let rx_avail_off = core::ptr::addr_of_mut!(RX_AVAIL) as u32;
-    // SAFETY: addr_of_mut! over indexed static doesn't deref, but
-    // Rust's E0133 still flags the index expression. Single-thread
-    // driver, no data race.
+    // SAFETY: INV-32. `addr_of_mut!` forms no reference; the index
+    // expression on the static is what needs the unsafe block.
     let rx_buf0_off = unsafe { core::ptr::addr_of_mut!(RX_BUFS[0]) } as u32;
 
     // Build 8 descriptors, one per rx buffer. The kernel writes each
@@ -887,9 +821,10 @@ fn populate_rx() -> Result<(), ()> {
     // physical address and cannot store to a descriptor).
     for i in 0..RX_BUF_COUNT {
         let buf_off = rx_buf0_off + (i as u32) * (ETH_FRAME_MAX as u32);
-        // SAFETY: extern host-fn — kernel cap-checks Net + WRITE and
-        // bounds-checks the span against our lin-mem.
-        if unsafe { wari_nic_dma_set_buf(RING_RX, i as u32, buf_off, ETH_FRAME_MAX as u32) } != 0 {
+        // SAFETY: INV-25, INV-32. `buf_off` is `RX_BUFS[i]`, a static
+        // rx buffer the driver reads only after the device returns
+        // descriptor `i` in the used ring.
+        if unsafe { host::nic_dma_set_buf(RING_RX, i as u32, buf_off, ETH_FRAME_MAX as u32) } != 0 {
             return Err(());
         }
     }
@@ -914,7 +849,7 @@ fn populate_rx() -> Result<(), ()> {
     }
 
     // Kick the device. SAFETY: extern host-fn, kernel cap-checks.
-    let r = unsafe { wari_nic_queue_notify(0) };
+    let r = host::nic_queue_notify(0);
     if r == 0 {
         Ok(())
     } else {
@@ -956,8 +891,10 @@ pub fn driver_tx_send(buf_off: u32, len: u32) -> i32 {
     // The kernel validates `[buf_off, buf_off + len)` against our
     // lin-mem and writes the descriptor (INV-25). On the TX ring it
     // is never device-writable: the device reads, doesn't write.
-    // SAFETY: extern host-fn, kernel cap-checks Net + WRITE.
-    if unsafe { wari_nic_dma_set_buf(RING_TX, desc_idx as u32, buf_off, len) } != 0 {
+    // SAFETY: INV-25, INV-32. `buf_off` is the static `TX_BUF` (see the
+    // callers); `tx_in_flight()` was false above and the driver does
+    // not write it again until the device returns the descriptor.
+    if unsafe { host::nic_dma_set_buf(RING_TX, desc_idx as u32, buf_off, len) } != 0 {
         return -1;
     }
 
@@ -965,6 +902,8 @@ pub fn driver_tx_send(buf_off: u32, len: u32) -> i32 {
     // idx by exactly one to publish it. (Up to PM-78 the entry index
     // was derived from a counter nothing ever advanced: the first
     // frame was published twice and every later one not at all.)
+    // SAFETY: INV-32. `TX_AVAIL_NEXT` and the TX ring are touched by
+    // one export at a time.
     let avail_idx = unsafe {
         let next = TX_AVAIL_NEXT;
         write_u16_le(
@@ -977,8 +916,7 @@ pub fn driver_tx_send(buf_off: u32, len: u32) -> i32 {
     };
     write_u16_le(tx_avail_off + 2, avail_idx);
 
-    // SAFETY: extern host-fn, kernel cap-checks.
-    unsafe { wari_nic_queue_notify(1) }
+    host::nic_queue_notify(1)
 }
 
 /// Drain the rx used ring. Returns the byte count of the next
@@ -1000,7 +938,8 @@ pub fn driver_rx_pop() -> u64 {
     let rx_used_off = core::ptr::addr_of_mut!(RX_USED) as u32;
     let device_idx = read_u16_le(rx_used_off + 2);
 
-    // SAFETY: single-threaded driver, RX_USED_SEEN is local.
+    // SAFETY: INV-32. `RX_USED_SEEN` is touched by one export at a
+    // time.
     let seen = unsafe { RX_USED_SEEN };
     if device_idx == seen {
         return 0; // no new packets
@@ -1013,7 +952,7 @@ pub fn driver_rx_pop() -> u64 {
     let desc_id = read_u32_le(elem_off);
     let used_len = read_u32_le(elem_off + 4);
 
-    // SAFETY: single-threaded.
+    // SAFETY: INV-32, as above.
     unsafe {
         RX_USED_SEEN = seen.wrapping_add(1);
     }
@@ -1023,8 +962,8 @@ pub fn driver_rx_pop() -> u64 {
     if (desc_id as usize) >= RX_BUF_COUNT {
         return 0; // device returned an unexpected desc_id
     }
-    // SAFETY: addr_of_mut! doesn't deref; the index expression
-    // requires unsafe. Single-thread driver, no race.
+    // SAFETY: INV-32. `addr_of_mut!` forms no reference; `desc_id`
+    // was bounds-checked above.
     let buf_off = unsafe { core::ptr::addr_of_mut!(RX_BUFS[desc_id as usize]) } as u32;
     (buf_off as u64) | ((used_len as u64) << 32)
 }
@@ -1038,20 +977,22 @@ pub fn driver_rx_recycle(desc_idx: u32) -> i32 {
     }
 
     let rx_avail_off = core::ptr::addr_of_mut!(RX_AVAIL) as u32;
-    // SAFETY: addr_of_mut! over indexed static doesn't deref, but
-    // Rust's E0133 still flags the index expression. Single-thread
-    // driver, no data race.
+    // SAFETY: INV-32. `addr_of_mut!` forms no reference; the index
+    // expression on the static is what needs the unsafe block.
     let rx_buf0_off = unsafe { core::ptr::addr_of_mut!(RX_BUFS[0]) } as u32;
     let buf_off = rx_buf0_off + desc_idx * (ETH_FRAME_MAX as u32);
 
     // Rewrite the descriptor (idempotent): the kernel re-validates
     // the span and rewrites the whole descriptor (INV-25).
-    // SAFETY: extern host-fn — kernel cap-checks Net + WRITE.
-    if unsafe { wari_nic_dma_set_buf(RING_RX, desc_idx, buf_off, ETH_FRAME_MAX as u32) } != 0 {
+    // SAFETY: INV-25, INV-32. `RX_BUFS[desc_idx]`, a static rx buffer
+    // whose frame the caller has finished with (it is being recycled).
+    if unsafe { host::nic_dma_set_buf(RING_RX, desc_idx, buf_off, ETH_FRAME_MAX as u32) } != 0 {
         return -1;
     }
 
     // Append to avail ring.
+    // SAFETY: INV-32. `RX_AVAIL_NEXT` and the RX ring are touched by
+    // one export at a time.
     let avail_idx = unsafe {
         let next = RX_AVAIL_NEXT;
         write_u16_le(
@@ -1064,8 +1005,7 @@ pub fn driver_rx_recycle(desc_idx: u32) -> i32 {
     };
     write_u16_le(rx_avail_off + 2, avail_idx);
 
-    // SAFETY: extern host-fn.
-    unsafe { wari_nic_queue_notify(0) }
+    host::nic_queue_notify(0)
 }
 
 // ── smoltcp Interface (PR Net-5b) ────────────────────────────────
@@ -1165,7 +1105,10 @@ mod nic_iface {
                 None => return Err(-3),
             };
             // Find a free buffer pair.
-            let slot = match SOCKET_HANDLE_FOR_BUF.iter().position(|s| s.is_none()) {
+            let slot = match (*core::ptr::addr_of!(SOCKET_HANDLE_FOR_BUF))
+                .iter()
+                .position(|s| s.is_none())
+            {
                 Some(i) => i,
                 None => return Err(-3), // E_NOMEM
             };
@@ -1187,7 +1130,7 @@ mod nic_iface {
     /// default; binding to a specific local IP is Phase-2).
     /// Returns 0 on success, `-2` if the handle is unknown.
     pub fn socket_bind(raw_handle: u32, _ip_be: u32, port: u32) -> i32 {
-        // SAFETY: single-thread driver.
+        // SAFETY: INV-32 (one export at a time touches driver state).
         unsafe {
             let slot = raw_handle as usize;
             if slot >= SOCKET_BACKING_LEN || SOCKET_HANDLE_FOR_BUF[slot].is_none() {
@@ -1207,7 +1150,7 @@ mod nic_iface {
     /// smoltcp's listen call fails (already-listening / connected).
     pub fn socket_listen(raw_handle: u32) -> i32 {
         use smoltcp::socket::tcp;
-        // SAFETY: single-thread driver.
+        // SAFETY: INV-32 (one export at a time touches driver state).
         unsafe {
             let sockets = match &mut *addr_of_mut!(SOCKETS) {
                 Some(s) => s,
@@ -1349,7 +1292,7 @@ mod nic_iface {
     /// `socket_create_tcp`. Returns 0 on success, `-2` (E_INVAL)
     /// if the handle is unknown.
     pub fn socket_close(raw_handle: u32) -> i32 {
-        // SAFETY: same as socket_create.
+        // SAFETY: INV-32, as `socket_create_tcp`.
         unsafe {
             let sockets = match &mut *addr_of_mut!(SOCKETS) {
                 Some(s) => s,
@@ -1380,17 +1323,10 @@ mod nic_iface {
         let config = Config::new(HardwareAddress::Ethernet(hwaddr));
         // SAFETY: `_start` runs once at boot; INV-32 — this
         // static-mut access happens before any poll.
-        // `addr_of_mut!(DEVICE).as_mut()` is sound because DEVICE is
-        // a valid initialized static.
-        let mut iface = unsafe {
-            Interface::new(
-                config,
-                addr_of_mut!(DEVICE)
-                    .as_mut()
-                    .expect("DEVICE static is non-null"),
-                Instant::from_millis(0),
-            )
-        };
+        // `&mut *addr_of_mut!(DEVICE)` is sound because DEVICE is a
+        // valid initialized static and no other reference to it is live.
+        let mut iface =
+            unsafe { Interface::new(config, &mut *addr_of_mut!(DEVICE), Instant::from_millis(0)) };
         let mut push_ok = true;
         iface.update_ip_addrs(|addrs| {
             if addrs
@@ -1406,7 +1342,7 @@ mod nic_iface {
         if !push_ok {
             return Err(());
         }
-        // SAFETY: same as Interface::new above.
+        // SAFETY: INV-32, as `Interface::new` above.
         unsafe {
             INTERFACE = Some(iface);
             SOCKETS = Some(SocketSet::new(&mut SOCKETS_STORAGE[..]));
@@ -1436,9 +1372,7 @@ mod nic_iface {
                 Some(s) => s,
                 None => return false,
             };
-            let device = addr_of_mut!(DEVICE)
-                .as_mut()
-                .expect("DEVICE static is non-null");
+            let device = &mut *addr_of_mut!(DEVICE);
             // Irrefutable while only `medium-ethernet` is enabled; a new
             // medium makes this a compile error, not a silent skip.
             let HardwareAddress::Ethernet(EthernetAddress(mac)) = iface.hardware_addr();
@@ -1496,6 +1430,7 @@ pub fn driver_poll(timestamp_ms: u64) -> i32 {
 // so the header is always 12 zero bytes; smoltcp does not see it
 // (the `consume` closures get a slice that skips past the header).
 
+/// The smoltcp `Device` over the VirtIO-net virtqueues (qemu).
 #[cfg(feature = "qemu")]
 pub mod phy {
     use core::sync::atomic::{compiler_fence, Ordering};
@@ -1513,6 +1448,7 @@ pub mod phy {
     pub struct NicDevice;
 
     impl NicDevice {
+        /// The (zero-sized) device handle.
         pub const fn new() -> Self {
             Self
         }
@@ -1567,9 +1503,9 @@ pub mod phy {
 
             // Recover desc_idx from buf_off. RX_BUFS[i] is at
             // a fixed offset; (buf_off - rx_buf0_off) /
-            // sizeof(buf) gives the index. SAFETY: addr_of_mut!
-            // over indexed-into static needs the unsafe gate even
-            // though it doesn't deref.
+            // sizeof(buf) gives the index.
+            // SAFETY: INV-32. `addr_of_mut!` forms no reference; the
+            // index expression on the static needs the unsafe block.
             let rx_buf0_off = unsafe { core::ptr::addr_of_mut!(RX_BUFS[0]) } as u32;
             let desc_idx = (buf_off - rx_buf0_off) / (ETH_FRAME_MAX as u32);
 
@@ -1622,8 +1558,10 @@ pub mod phy {
             // to ETH_FRAME_MAX immediately below — it is device-
             // controlled and NOT bounded anywhere else. An earlier
             // version of this comment claimed the bound was "checked
-            // at attach time"; no such check exists. Single-threaded. smoltcp
-            // 0.11 takes &mut [u8] to allow in-place processing.
+            // at attach time"; no such check exists. INV-32: one export
+            // at a time; INV-25: the device returned this buffer through
+            // the used ring, so it no longer writes it. smoltcp 0.11
+            // takes &mut [u8] to allow in-place processing.
             let slice = unsafe { core::slice::from_raw_parts_mut(frame_off as *mut u8, frame_len) };
             let r = f(slice);
 
@@ -1662,12 +1600,15 @@ pub mod phy {
             let tx_buf_off = core::ptr::addr_of_mut!(TX_BUF) as u32;
             let frame_off = tx_buf_off + VIRTIO_NET_HDR_LEN as u32;
             // SAFETY: TX_BUF is ETH_FRAME_MAX bytes; total_len ≤
-            // SMOLTCP_MTU + 12 < ETH_FRAME_MAX. Single-threaded.
+            // SMOLTCP_MTU + 12 < ETH_FRAME_MAX. INV-32: one export at a
+            // time, and `tx_in_flight` above proved the device is done
+            // with TX_BUF (INV-25).
             let slice = unsafe { core::slice::from_raw_parts_mut(frame_off as *mut u8, len) };
 
             // Zero the VirtIO-net header (no protocol features
             // negotiated → 12 zero bytes).
-            // SAFETY: TX_BUF is owned, header is in-bounds.
+            // SAFETY: INV-32. TX_BUF is this module's, not in flight
+            // (see above), and the header is in bounds.
             unsafe {
                 core::ptr::write_bytes(tx_buf_off as *mut u8, 0, VIRTIO_NET_HDR_LEN);
             }
@@ -1691,12 +1632,12 @@ pub mod phy {
 // trait the same way it does for qemu — the upper-layer code in
 // `nic_iface` is platform-neutral.
 
+/// The smoltcp `Device` over the JH7110 GMAC rings (vf2).
 #[cfg(feature = "vf2")]
 pub mod vf2_phy {
     use super::{
-        vf2_desc_status, vf2_state, wari_net_mmio_read32, wari_net_mmio_write32,
-        wari_nic_dma_set_buf, wari_nic_ring_kick, wari_nic_ring_rewind, ETH_FRAME_MAX, RING_RX,
-        RING_TX, VF2_RBSZ, VF2_RING_LEN, VF2_RX_BUFS, VF2_TX_BUFS, VF2_TX_SCRATCH,
+        host, vf2_desc_status, vf2_state, ETH_FRAME_MAX, RING_RX, RING_TX, VF2_RBSZ, VF2_RING_LEN,
+        VF2_RX_BUFS, VF2_TX_BUFS, VF2_TX_SCRATCH,
     };
     use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
     use smoltcp::time::Instant;
@@ -1707,6 +1648,7 @@ pub mod vf2_phy {
     pub struct NicDevice;
 
     impl NicDevice {
+        /// The (zero-sized) device handle.
         pub const fn new() -> Self {
             Self
         }
@@ -1767,6 +1709,8 @@ pub mod vf2_phy {
             // Watch StRa (re-arms) against StRf (frames found): they
             // must track 1:1. A 2:1 ratio is the double-re-arm bug —
             // build 152 on silicon logged StRa=182 / StRf=91.
+            // SAFETY: INV-32. `vf2_state` counters are touched by one
+            // export at a time.
             unsafe {
                 vf2_state::C_RECEIVE_CALLS = vf2_state::C_RECEIVE_CALLS.wrapping_add(1);
                 vf2_state::RX_CALL_COUNT = vf2_state::RX_CALL_COUNT.wrapping_add(1);
@@ -1776,12 +1720,12 @@ pub mod vf2_phy {
                 // invisibly. See docs/net-driver-vf2.md / the build-156 loss.
                 #[cfg(feature = "net-diag")]
                 if vf2_state::RX_CALL_COUNT & 0xFFFF == 0 {
-                    let _ = super::wari_drv_log_u32(0x5374_5263, vf2_state::C_RECEIVE_CALLS);
-                    let _ = super::wari_drv_log_u32(0x5374_5266, vf2_state::C_FRAMES_FOUND);
-                    let _ = super::wari_drv_log_u32(0x5374_4363, vf2_state::C_CONSUME_CALLS);
-                    let _ = super::wari_drv_log_u32(0x5374_4463, vf2_state::C_DROP_CALLS);
-                    let _ = super::wari_drv_log_u32(0x5374_5261, vf2_state::C_REARM_CALLS);
-                    let _ = super::wari_drv_log_u32(0x5374_5478, vf2_state::C_TX_SENT);
+                    let _ = super::host::drv_log_u32(0x5374_5263, vf2_state::C_RECEIVE_CALLS);
+                    let _ = super::host::drv_log_u32(0x5374_5266, vf2_state::C_FRAMES_FOUND);
+                    let _ = super::host::drv_log_u32(0x5374_4363, vf2_state::C_CONSUME_CALLS);
+                    let _ = super::host::drv_log_u32(0x5374_4463, vf2_state::C_DROP_CALLS);
+                    let _ = super::host::drv_log_u32(0x5374_5261, vf2_state::C_REARM_CALLS);
+                    let _ = super::host::drv_log_u32(0x5374_5478, vf2_state::C_TX_SENT);
                 }
             }
             // NOTE: builds 110-152 re-armed the previously-yielded
@@ -1803,9 +1747,9 @@ pub mod vf2_phy {
             super::diag::maybe_snapshot(GMAC_BASE);
             // Round-robin walk over the 16 RX descriptors looking
             // for one whose OWN bit was cleared by the DMA engine.
-            // SAFETY: single-threaded driver; static muts are the
-            // only data path. Module-static read of OWN bit is
-            // atomic at the 32-bit-aligned word level on RISC-V.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`
+            // and the RX buffers) and INV-25: a buffer is read only after
+            // the kernel reports its descriptor's OWN bit clear.
             unsafe {
                 let start = vf2_state::RX_NEXT;
                 for n in 0..16usize {
@@ -1839,7 +1783,7 @@ pub mod vf2_phy {
                             vf2_state::C_RX_REJECTED =
                                 vf2_state::C_RX_REJECTED.wrapping_add(1);
                             // tag = 'rXBd' — rejected descriptor.
-                            let _ = super::wari_drv_log_u32(0x7258_4264, rdes3);
+                            let _ = super::host::drv_log_u32(0x7258_4264, rdes3);
                             vf2_rx_rearm(i);
                             continue;
                         }
@@ -1852,7 +1796,7 @@ pub mod vf2_phy {
                         #[cfg(feature = "net-diag")]
                         let val = ((i as u32) << 24) | (rdes3 & 0x00FF_FFFF);
                         #[cfg(feature = "net-diag")]
-                        let _ = super::wari_drv_trace_u32(0x7258_4672, val);
+                        let _ = super::host::drv_trace_u32(0x7258_4672, val);
                         vf2_state::C_FRAMES_FOUND = vf2_state::C_FRAMES_FOUND.wrapping_add(1);
                         // RX is healthy — clear any pending recovery cooldown
                         // so the first recovery after a future wedge is prompt.
@@ -1903,7 +1847,7 @@ pub mod vf2_phy {
                 if vf2_state::EMPTY_POLLS & 0x0FFF == 0 {
                     const DMA_CH0_STATUS: u32 = 0x1160;
                     const DMA_STATUS_RBU: u32 = 1 << 7;
-                    let st = wari_net_mmio_read32(GMAC_BASE + DMA_CH0_STATUS);
+                    let st = host::net_mmio_read32(GMAC_BASE + DMA_CH0_STATUS);
 
                     // Stall telemetry. Build 160 sat at StRf=44 for 860
                     // counter dumps with RBU CLEAR -- the engine had not
@@ -1924,18 +1868,18 @@ pub mod vf2_phy {
                         const MMC_RX_FRAMECOUNT_GB: u32 = 0x0780;
                         const MMC_RX_CRC_ERROR: u32 = 0x0794;
                         const DMA_CH0_CUR_RXDESC: u32 = 0x114C;
-                        let rx_frames = wari_net_mmio_read32(GMAC_BASE + MMC_RX_FRAMECOUNT_GB);
-                        let rx_crc = wari_net_mmio_read32(GMAC_BASE + MMC_RX_CRC_ERROR);
-                        let cur = wari_net_mmio_read32(GMAC_BASE + DMA_CH0_CUR_RXDESC);
+                        let rx_frames = host::net_mmio_read32(GMAC_BASE + MMC_RX_FRAMECOUNT_GB);
+                        let rx_crc = host::net_mmio_read32(GMAC_BASE + MMC_RX_CRC_ERROR);
+                        let cur = host::net_mmio_read32(GMAC_BASE + DMA_CH0_CUR_RXDESC);
                         // 'MRxF' frames at MAC / 'MRxC' CRC errors /
                         // 'DCur' engine's current descriptor / 'DSts'.
-                        let _ = super::wari_drv_log_u32(0x4D52_7846, rx_frames);
-                        let _ = super::wari_drv_log_u32(0x4D52_7843, rx_crc);
-                        let _ = super::wari_drv_log_u32(0x4443_7572, cur);
-                        let _ = super::wari_drv_log_u32(0x4453_7473, st);
+                        let _ = super::host::drv_log_u32(0x4D52_7846, rx_frames);
+                        let _ = super::host::drv_log_u32(0x4D52_7843, rx_crc);
+                        let _ = super::host::drv_log_u32(0x4443_7572, cur);
+                        let _ = super::host::drv_log_u32(0x4453_7473, st);
                         // What WE see in the descriptor we are parked on.
                         let own = vf2_desc_status(RING_RX, vf2_state::RX_NEXT);
-                        let _ = super::wari_drv_log_u32(0x524F_776E, own); // 'ROwn'
+                        let _ = super::host::drv_log_u32(0x524F_776E, own); // 'ROwn'
 
                         // ── Wedge detect + recovery (rx-stall-investigation
                         //    §6.1 + §7). MTL_RXQ0_MISSED counts frames the
@@ -1950,17 +1894,17 @@ pub mod vf2_phy {
                         //    a wrong offset is low-harm.
                         const MTL_RXQ0_MISSED: u32 = 0x0D34;
                         const MMC_RX_FIFO_OVERFLOW: u32 = 0x07D4;
-                        let missed = wari_net_mmio_read32(GMAC_BASE + MTL_RXQ0_MISSED);
-                        let fifo_ovf = wari_net_mmio_read32(GMAC_BASE + MMC_RX_FIFO_OVERFLOW);
-                        let _ = super::wari_drv_log_u32(0x4D52_784D, missed); // 'MRxM'
-                        let _ = super::wari_drv_log_u32(0x5278_4F66, fifo_ovf); // 'RxOf'
+                        let missed = host::net_mmio_read32(GMAC_BASE + MTL_RXQ0_MISSED);
+                        let fifo_ovf = host::net_mmio_read32(GMAC_BASE + MMC_RX_FIFO_OVERFLOW);
+                        let _ = super::host::drv_log_u32(0x4D52_784D, missed); // 'MRxM'
+                        let _ = super::host::drv_log_u32(0x5278_4F66, fifo_ovf); // 'RxOf'
                         // §7 discriminators: RX_CONTROL.SR (bit0) — is the
                         // engine even started? — and MAC_PHYIF link status,
                         // to rule PHY/link in or out at the freeze.
-                        let rxctrl = wari_net_mmio_read32(GMAC_BASE + 0x1108);
-                        let phyif = wari_net_mmio_read32(GMAC_BASE + 0x00F8);
-                        let _ = super::wari_drv_log_u32(0x5258_5372, rxctrl); // 'RXSr'
-                        let _ = super::wari_drv_log_u32(0x5048_5966, phyif); // 'PHYf'
+                        let rxctrl = host::net_mmio_read32(GMAC_BASE + 0x1108);
+                        let phyif = host::net_mmio_read32(GMAC_BASE + 0x00F8);
+                        let _ = super::host::drv_log_u32(0x5258_5372, rxctrl); // 'RXSr'
+                        let _ = super::host::drv_log_u32(0x5048_5966, phyif); // 'PHYf'
                         // MTL_RXQ0_DEBUG — the H1/H2 discriminator, and the
                         // one datum that tells us WHY MRxF freezes rather
                         // than only that it does. RXQSTS (bits 5:4) is the
@@ -1979,8 +1923,8 @@ pub mod vf2_phy {
                         //        descriptor or DMA work can fix that, and
                         //        the next step is a MAC-level reset.
                         const MTL_RXQ0_DEBUG: u32 = 0x0D38;
-                        let rxq_dbg = wari_net_mmio_read32(GMAC_BASE + MTL_RXQ0_DEBUG);
-                        let _ = super::wari_drv_log_u32(0x5251_4462, rxq_dbg); // 'RQDb'
+                        let rxq_dbg = host::net_mmio_read32(GMAC_BASE + MTL_RXQ0_DEBUG);
+                        let _ = super::host::drv_log_u32(0x5251_4462, rxq_dbg); // 'RQDb'
 
                         // Recover a STOPPED engine (RBU CLEAR) the RBU kick
                         // below cannot reach: full ring re-arm + Start-
@@ -2028,7 +1972,7 @@ pub mod vf2_phy {
                             vf2_state::MRXF_STALL_STREAK = 0;
                             // tag 'RXrc' — a full RX-channel recovery ran.
                             let _ =
-                                super::wari_drv_log_u32(0x5258_7263, vf2_state::C_RX_RECOVERS);
+                                super::host::drv_log_u32(0x5258_7263, vf2_state::C_RX_RECOVERS);
                         } else {
                             vf2_state::RECOVER_COOLDOWN =
                                 vf2_state::RECOVER_COOLDOWN.saturating_sub(1);
@@ -2036,14 +1980,14 @@ pub mod vf2_phy {
                     }
 
                     if st & DMA_STATUS_RBU != 0 {
-                        let _ = wari_net_mmio_write32(
+                        let _ = host::net_mmio_write32(
                             GMAC_BASE + DMA_CH0_STATUS,
                             DMA_STATUS_RBU,
                         );
-                        let _ = wari_nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
+                        let _ = host::nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
                         vf2_state::C_RX_KICKS = vf2_state::C_RX_KICKS.wrapping_add(1);
                         // tag = 'rXKk' — watchdog resumed a suspended channel.
-                        let _ = super::wari_drv_log_u32(0x7258_4B6B, vf2_state::C_RX_KICKS);
+                        let _ = super::host::drv_log_u32(0x7258_4B6B, vf2_state::C_RX_KICKS);
                     }
                 }
             }
@@ -2051,7 +1995,7 @@ pub mod vf2_phy {
         }
 
         fn transmit(&mut self, _ts: Instant) -> Option<Self::TxToken<'_>> {
-            // SAFETY: same as above.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`).
             unsafe {
                 let i = vf2_state::TX_NEXT;
                 let tdes3 = vf2_desc_status(RING_TX, i);
@@ -2064,6 +2008,7 @@ pub mod vf2_phy {
         }
     }
 
+    /// A received frame: RX ring slot `idx`, `len` bytes.
     pub struct Vf2NicRxToken {
         idx: usize,
         len: u16,
@@ -2079,6 +2024,9 @@ pub mod vf2_phy {
     /// Also traces `rXCn`+idx (debug-kernel builds) so traces can
     /// distinguish the consumed-vs-leaked descriptor cases.
     fn vf2_rx_rearm(idx: usize) {
+        // SAFETY: INV-32 (one export at a time touches `vf2_state`;
+        // `addr_of!` forms no reference to the buffer) and INV-25: the
+        // kernel refuses to re-arm a descriptor the engine owns.
         unsafe {
             // Bump counter for the periodic StRa stat dump. The
             // earlier per-step rRaE/rRaB/rRaW/rRaX saturation tags
@@ -2091,7 +2039,7 @@ pub mod vf2_phy {
             // need to.
             vf2_state::C_REARM_CALLS = vf2_state::C_REARM_CALLS.wrapping_add(1);
             let buf_off = core::ptr::addr_of!(VF2_RX_BUFS.bufs[idx]) as u32;
-            let rc = wari_nic_dma_set_buf(RING_RX, idx as u32, buf_off, VF2_RBSZ);
+            let rc = host::nic_dma_set_buf(RING_RX, idx as u32, buf_off, VF2_RBSZ);
             // Then re-ring the RX tail so DWMAC4 walks the descriptor
             // just re-armed. `nic_ring_kick` orders the kernel's
             // descriptor stores before the tail write (`fence w,o`).
@@ -2106,18 +2054,18 @@ pub mod vf2_phy {
             // Clearing it here makes re-arm the recovery path too.
             const DMA_CH0_STATUS: u32 = 0x1160;
             const DMA_STATUS_RBU: u32 = 1 << 7;
-            let _ = wari_net_mmio_write32(GMAC_BASE + DMA_CH0_STATUS, DMA_STATUS_RBU);
+            let _ = host::net_mmio_write32(GMAC_BASE + DMA_CH0_STATUS, DMA_STATUS_RBU);
 
-            let _ = wari_nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
+            let _ = host::nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
             // tag = 'rXTl' — RX re-arm + tail doorbell; val = the
             // kernel's answer to the re-arm (0, or refused).
             #[cfg(feature = "net-diag")]
-            let _ = super::wari_drv_trace_u32(0x7258_546C, rc as u32);
+            let _ = super::host::drv_trace_u32(0x7258_546C, rc as u32);
             #[cfg(not(feature = "net-diag"))]
             let _ = rc;
             // tag = 'rXCn' — descriptor re-armed. val = slot idx.
             #[cfg(feature = "net-diag")]
-            let _ = super::wari_drv_trace_u32(0x7258_434E, idx as u32);
+            let _ = super::host::drv_trace_u32(0x7258_434E, idx as u32);
         }
     }
 
@@ -2148,7 +2096,7 @@ pub mod vf2_phy {
             const RXCTRL_STOP: u32 = 0x0001_0000 | (1536 << 1);
 
             // 1. Stop the RX DMA.
-            let _ = wari_net_mmio_write32(GMAC_BASE + RXCTRL, RXCTRL_STOP);
+            let _ = host::net_mmio_write32(GMAC_BASE + RXCTRL, RXCTRL_STOP);
 
             // 2. Re-arm every descriptor the engine has handed back and
             //    reset the software cursor to the head of the ring. A
@@ -2158,7 +2106,7 @@ pub mod vf2_phy {
             for idx in 0..VF2_RING_LEN {
                 if vf2_desc_status(RING_RX, idx) & RDES3_OWN == 0 {
                     let buf_off = core::ptr::addr_of!(VF2_RX_BUFS.bufs[idx]) as u32;
-                    let _ = wari_nic_dma_set_buf(RING_RX, idx as u32, buf_off, VF2_RBSZ);
+                    let _ = host::nic_dma_set_buf(RING_RX, idx as u32, buf_off, VF2_RBSZ);
                 }
             }
             vf2_state::RX_NEXT = 0;
@@ -2170,14 +2118,14 @@ pub mod vf2_phy {
             //    loop isn't watching, so RX still looks stalled. The
             //    kernel rewrites the list address and ring length; it
             //    refuses while SR is set, and SR is clear here (step 1).
-            let _ = wari_nic_ring_rewind(RING_RX);
+            let _ = host::nic_ring_rewind(RING_RX);
 
             // 4. Clear any sticky RBU, then restart the RX DMA (SR=1).
-            let _ = wari_net_mmio_write32(GMAC_BASE + DMA_CH0_STATUS, DMA_STATUS_RBU);
-            let _ = wari_net_mmio_write32(GMAC_BASE + RXCTRL, RXCTRL_RUN);
+            let _ = host::net_mmio_write32(GMAC_BASE + DMA_CH0_STATUS, DMA_STATUS_RBU);
+            let _ = host::net_mmio_write32(GMAC_BASE + RXCTRL, RXCTRL_RUN);
 
             // 5. Re-ring the tail so the engine walks all 16 armed descs.
-            let _ = wari_nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
+            let _ = host::nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
         }
     }
 
@@ -2190,13 +2138,15 @@ pub mod vf2_phy {
             // before the closure runs, so we can tell consume from
             // Drop and prove smoltcp is actually processing the
             // frame rather than silently leaking the token.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`).
             unsafe {
                 vf2_state::C_CONSUME_CALLS = vf2_state::C_CONSUME_CALLS.wrapping_add(1);
                 #[cfg(feature = "net-diag")]
-                let _ = super::wari_drv_trace_u32(0x7258_4365, self.idx as u32);
+                let _ = super::host::drv_trace_u32(0x7258_4365, self.idx as u32);
             }
-            // SAFETY: single-threaded driver; this slot's buffer is
-            // exclusively ours until we re-arm the descriptor below.
+            // SAFETY: INV-32 (one export at a time) and INV-25: the
+            // engine cleared OWN on this slot, so its buffer is ours
+            // until we re-arm the descriptor below.
             let result = unsafe {
                 let buf = &mut VF2_RX_BUFS.bufs[self.idx][..self.len as usize];
                 f(buf)
@@ -2218,10 +2168,11 @@ pub mod vf2_phy {
             // Build-109 bracket: 'rXDr' (drop entry) — fires
             // every time Rust drops the token, including the
             // already-consumed case where idx == usize::MAX.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`).
             unsafe {
                 vf2_state::C_DROP_CALLS = vf2_state::C_DROP_CALLS.wrapping_add(1);
                 #[cfg(feature = "net-diag")]
-                let _ = super::wari_drv_trace_u32(0x7258_4472, self.idx as u32);
+                let _ = super::host::drv_trace_u32(0x7258_4472, self.idx as u32);
             }
             if self.idx != usize::MAX {
                 vf2_rx_rearm(self.idx);
@@ -2229,6 +2180,7 @@ pub mod vf2_phy {
         }
     }
 
+    /// A transmit slot; `consume` picks a free one at send time.
     pub struct Vf2NicTxToken {
         idx: usize,
     }
@@ -2251,6 +2203,7 @@ pub mod vf2_phy {
             // returning None) does exactly that — but the Device
             // contract still requires calling `f`, so it gets a scratch
             // buffer outside the ring and the result is discarded.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`).
             let free = unsafe {
                 let start = vf2_state::TX_NEXT;
                 (0..16usize)
@@ -2261,21 +2214,24 @@ pub mod vf2_phy {
             let i = match free {
                 Some(c) => c,
                 None => {
-                    // SAFETY: scratch is driver-private, never handed to
-                    // the DMA engine, and this is the only writer.
+                    // SAFETY: INV-32. The scratch is driver-private, never
+                    // handed to the DMA engine, and this is the only writer.
                     let result = unsafe { f(&mut VF2_TX_SCRATCH[..len]) };
+                    // SAFETY: INV-32 (one export at a time touches
+                    // `vf2_state`).
                     unsafe {
                         vf2_state::C_TX_DROPPED = vf2_state::C_TX_DROPPED.wrapping_add(1);
                         // tag = 'tXFl' — TX ring full, frame dropped.
-                        let _ = super::wari_drv_log_u32(0x7458_466C, len as u32);
+                        let _ = super::host::drv_log_u32(0x7458_466C, len as u32);
                     }
                     return result;
                 }
             };
 
-            // SAFETY: TX_BUFS[i] is exclusively ours — the descriptor
-            // check above proved the DMA engine has released slot i,
-            // and nothing republishes it until the write below.
+            // SAFETY: INV-32 (one export at a time) and INV-25: TX_BUFS[i]
+            // is exclusively ours — the descriptor check above proved the
+            // DMA engine has released slot i, and nothing republishes it
+            // until the write below.
             let result = unsafe {
                 let buf = &mut VF2_TX_BUFS.bufs[i][..len];
                 f(buf)
@@ -2283,20 +2239,22 @@ pub mod vf2_phy {
 
             // Build-118: clean tag (idx in val.b3), bump TX counter
             // for the periodic StTx stat dump.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`).
             unsafe {
                 vf2_state::C_TX_SENT = vf2_state::C_TX_SENT.wrapping_add(1);
                 #[cfg(feature = "net-diag")]
                 let val = ((i as u32) << 24) | ((len as u32) & 0x00FF_FFFF);
                 #[cfg(feature = "net-diag")]
-                let _ = super::wari_drv_trace_u32(0x7458_5472, val);
+                let _ = super::host::drv_trace_u32(0x7458_5472, val);
             }
 
             // Publish: the kernel writes the descriptor (OWN | FD | LD |
             // length) and hands it to the engine, then the tail moves.
-            // SAFETY: extern host fns; same scoping invariants.
+            // SAFETY: INV-32 (one export at a time touches `vf2_state`;
+            // `addr_of!` forms no reference to the buffer).
             unsafe {
                 let buf_off = core::ptr::addr_of!(VF2_TX_BUFS.bufs[i]) as u32;
-                if wari_nic_dma_set_buf(RING_TX, i as u32, buf_off, len as u32) != 0 {
+                if host::nic_dma_set_buf(RING_TX, i as u32, buf_off, len as u32) != 0 {
                     // Refused (the slot was re-taken, or a length the
                     // descriptor cannot carry): the frame is dropped,
                     // as on a full ring.
@@ -2311,7 +2269,7 @@ pub mod vf2_phy {
                 // Tail = next descriptor (DWMAC processes descriptors
                 // while CURR != TAIL). The kernel orders its descriptor
                 // stores before the tail write.
-                let _ = wari_nic_ring_kick(RING_TX, next as u32);
+                let _ = host::nic_ring_kick(RING_TX, next as u32);
             }
             result
         }
@@ -2324,8 +2282,7 @@ pub mod vf2_phy {
 /// `Err(())` if the host fn signaled failure (cap denied or address
 /// out of range — both surface as `u32::MAX`).
 fn nic_read32(offset: u32) -> Result<u32, ()> {
-    // SAFETY: extern host-fn call. Kernel validates address, cap.
-    let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + offset) };
+    let v = host::net_mmio_read32(plat::NIC_BASE + offset);
     // The sentinel u32::MAX is also a legal device-features high
     // word in some configurations, but for VirtIO MagicValue,
     // Version, and DeviceID it can only legitimately occur on
@@ -2337,8 +2294,7 @@ fn nic_read32(offset: u32) -> Result<u32, ()> {
 /// Write a 32-bit NIC register at `offset`. `Err(())` if the host
 /// fn returned non-zero.
 fn nic_write32(offset: u32, val: u32) -> Result<(), ()> {
-    // SAFETY: extern host-fn call. Kernel validates address, cap.
-    let r = unsafe { wari_net_mmio_write32(plat::NIC_BASE + offset, val) };
+    let r = host::net_mmio_write32(plat::NIC_BASE + offset, val);
     if r == 0 {
         Ok(())
     } else {
@@ -2462,31 +2418,37 @@ fn init_virtio() -> Result<[u8; 6], ()> {
     // refuses to bring the device up rather than run on a kernel that
     // no longer checks. The adversarial test
     // `tests/security/tests/dma_escape.rs` asserts all nine tags.
-    // SAFETY: extern host-fns; on a rejected call nothing is written.
-    let rc_oob = unsafe { wari_nic_dma_set_buf(RING_RX, 0, u32::MAX - 64, ETH_FRAME_MAX as u32) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_OOB, rc_oob as u32) };
+    // The three `nic_dma_set_buf` below are deliberately invalid
+    // hand-offs the kernel must refuse; if it accepts one, the driver
+    // refuses to bring the device up, so nothing is DMA'd.
+    // SAFETY: INV-25 self-check, as described above.
+    let rc_oob = unsafe { host::nic_dma_set_buf(RING_RX, 0, u32::MAX - 64, ETH_FRAME_MAX as u32) };
+    let _ = host::drv_log_u32(TAG_DMA_OOB, rc_oob as u32);
+    // SAFETY: INV-25 self-check, as above.
     let rc_idx =
-        unsafe { wari_nic_dma_set_buf(RING_RX, QUEUE_SIZE, rx_avail_off, ETH_FRAME_MAX as u32) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_IDX, rc_idx as u32) };
-    let rc_len = unsafe { wari_nic_dma_set_buf(RING_RX, 0, rx_avail_off, u32::MAX / 2) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_LEN, rc_len as u32) };
-    let rc_qnum = unsafe { wari_net_mmio_write32(plat::NIC_BASE + VIRTIO_MMIO_QUEUE_NUM, 1024) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_QNUM, rc_qnum as u32) };
-    let rc_feat = unsafe {
-        wari_net_mmio_write32(
-            plat::NIC_BASE + VIRTIO_MMIO_DRIVER_FEATURES,
-            1 << VIRTIO_RING_F_EVENT_IDX,
-        )
-    };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_FEAT, rc_feat as u32) };
-    let rc_gmac = unsafe { wari_nic_attach_ring(RING_RX) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_GMAC, rc_gmac as u32) };
-    let rc_gkick = unsafe { wari_nic_ring_kick(RING_RX, 1) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_GKICK, rc_gkick as u32) };
-    let rc_grewind = unsafe { wari_nic_ring_rewind(RING_RX) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_GREWIND, rc_grewind as u32) };
-    let rc_gstatus = unsafe { wari_nic_dma_status(RING_RX, 0, rx_avail_off) };
-    let _ = unsafe { wari_drv_log_u32(TAG_DMA_GSTATUS, rc_gstatus as u32) };
+        unsafe { host::nic_dma_set_buf(RING_RX, QUEUE_SIZE, rx_avail_off, ETH_FRAME_MAX as u32) };
+    let _ = host::drv_log_u32(TAG_DMA_IDX, rc_idx as u32);
+    // SAFETY: INV-25 self-check, as above.
+    let rc_len = unsafe { host::nic_dma_set_buf(RING_RX, 0, rx_avail_off, u32::MAX / 2) };
+    let _ = host::drv_log_u32(TAG_DMA_LEN, rc_len as u32);
+    let rc_qnum = host::net_mmio_write32(plat::NIC_BASE + VIRTIO_MMIO_QUEUE_NUM, 1024);
+    let _ = host::drv_log_u32(TAG_DMA_QNUM, rc_qnum as u32);
+    let rc_feat = host::net_mmio_write32(
+        plat::NIC_BASE + VIRTIO_MMIO_DRIVER_FEATURES,
+        1 << VIRTIO_RING_F_EVENT_IDX,
+    );
+    let _ = host::drv_log_u32(TAG_DMA_FEAT, rc_feat as u32);
+    let rc_gmac = host::nic_attach_ring(RING_RX);
+    let _ = host::drv_log_u32(TAG_DMA_GMAC, rc_gmac as u32);
+    let rc_gkick = host::nic_ring_kick(RING_RX, 1);
+    let _ = host::drv_log_u32(TAG_DMA_GKICK, rc_gkick as u32);
+    let rc_grewind = host::nic_ring_rewind(RING_RX);
+    let _ = host::drv_log_u32(TAG_DMA_GREWIND, rc_grewind as u32);
+    // The kernel refuses on the board check before it looks at the
+    // landing slot, so any `u32` of ours serves as one.
+    let mut status_sink = 0u32;
+    let rc_gstatus = host::nic_dma_status(RING_RX, 0, &mut status_sink);
+    let _ = host::drv_log_u32(TAG_DMA_GSTATUS, rc_gstatus as u32);
     if [
         rc_oob, rc_idx, rc_len, rc_qnum, rc_feat, rc_gmac, rc_gkick, rc_grewind, rc_gstatus,
     ]
@@ -2561,15 +2523,13 @@ fn mdio_read_phy(gmac_base: u32, phy_addr: u32, reg: u32) -> u32 {
 
     let cmd = GB | GOC_READ | CR_CSR_DIV_26 | ((reg & 0x1F) << 16) | ((phy_addr & 0x1F) << 21);
 
-    // SAFETY: extern host fn into the kernel's net_mmio surface.
-    let _ = unsafe { wari_net_mmio_write32(gmac_base + MAC_MDIO_ADDRESS_OFFSET, cmd) };
+    let _ = host::net_mmio_write32(gmac_base + MAC_MDIO_ADDRESS_OFFSET, cmd);
 
     // Poll busy bit. PHY responses settle in ~µs; cap iterations
     // generously so a stuck-busy doesn't hang the boot.
     let mut tries = 0u32;
     loop {
-        // SAFETY: same.
-        let s = unsafe { wari_net_mmio_read32(gmac_base + MAC_MDIO_ADDRESS_OFFSET) };
+        let s = host::net_mmio_read32(gmac_base + MAC_MDIO_ADDRESS_OFFSET);
         if s & GB == 0 {
             break;
         }
@@ -2578,8 +2538,7 @@ fn mdio_read_phy(gmac_base: u32, phy_addr: u32, reg: u32) -> u32 {
             return 0xFFFF_FFFE;
         }
     }
-    // SAFETY: same.
-    let data = unsafe { wari_net_mmio_read32(gmac_base + MAC_MDIO_DATA_OFFSET) };
+    let data = host::net_mmio_read32(gmac_base + MAC_MDIO_DATA_OFFSET);
     data & 0xFFFF
 }
 
@@ -2596,17 +2555,14 @@ fn mdio_write_phy(gmac_base: u32, phy_addr: u32, reg: u32, value: u16) -> i32 {
     const GOC_WRITE: u32 = 0b01 << 2; // Clause-22 write
     const CR_CSR_DIV_26: u32 = 4 << 8;
 
-    // SAFETY: extern host fn.
-    let _ = unsafe { wari_net_mmio_write32(gmac_base + MAC_MDIO_DATA_OFFSET, value as u32) };
+    let _ = host::net_mmio_write32(gmac_base + MAC_MDIO_DATA_OFFSET, value as u32);
 
     let cmd = GB | GOC_WRITE | CR_CSR_DIV_26 | ((reg & 0x1F) << 16) | ((phy_addr & 0x1F) << 21);
-    // SAFETY: same.
-    let _ = unsafe { wari_net_mmio_write32(gmac_base + MAC_MDIO_ADDRESS_OFFSET, cmd) };
+    let _ = host::net_mmio_write32(gmac_base + MAC_MDIO_ADDRESS_OFFSET, cmd);
 
     let mut tries = 0u32;
     loop {
-        // SAFETY: same.
-        let s = unsafe { wari_net_mmio_read32(gmac_base + MAC_MDIO_ADDRESS_OFFSET) };
+        let s = host::net_mmio_read32(gmac_base + MAC_MDIO_ADDRESS_OFFSET);
         if s & GB == 0 {
             return 0;
         }
@@ -2617,12 +2573,14 @@ fn mdio_write_phy(gmac_base: u32, phy_addr: u32, reg: u32, value: u16) -> i32 {
     }
 }
 
+/// Driver entry (`_start`): bring the NIC up, start smoltcp and tell
+/// the kernel the MAC. On failure it returns early and the kernel's
+/// `Net` object stays uninitialized.
 pub fn driver_start() {
     // PR Phase-1c-2: log a milestone marker so the kernel-side
     // boot trace shows "the driver _start has begun executing".
     // tag = ASCII 'WAR\0' = 0x57415200.
-    // SAFETY: extern host-fn call (Net+ no-cap-required diagnostic).
-    let _ = unsafe { wari_drv_log_u32(0x57415200, 0xC0DE_0001) };
+    let _ = host::drv_log_u32(0x57415200, 0xC0DE_0001);
 
     #[cfg(feature = "qemu")]
     {
@@ -2637,8 +2595,7 @@ pub fn driver_start() {
             | ((mac[2] as u32) << 16)
             | ((mac[3] as u32) << 24);
         let mac_high = (mac[4] as u32) | ((mac[5] as u32) << 8);
-        // SAFETY: extern host-fn call. Kernel cap-checks Net+WRITE.
-        let _ = unsafe { wari_nic_set_mac(mac_low, mac_high) };
+        let _ = host::nic_set_mac(mac_low, mac_high);
 
         // PR Net-5b — bring up the smoltcp Interface. Failure here
         // means the kernel's run_tier2_net will see Net.initialized
@@ -2654,10 +2611,8 @@ pub fn driver_start() {
     #[cfg(feature = "vf2")]
     {
         const GMAC_VERSION_OFFSET: u32 = 0x110;
-        // SAFETY: extern host-fn — kernel cap-checks Net+READ and
-        // bounds-checks the address (now mapped post Phase-1c-1.6).
-        let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + GMAC_VERSION_OFFSET) };
-        let _ = unsafe { wari_drv_log_u32(0x474D4143, v) };
+        let v = host::net_mmio_read32(plat::NIC_BASE + GMAC_VERSION_OFFSET);
+        let _ = host::drv_log_u32(0x474D4143, v);
     }
 
     // PR Phase-1c-3d — correct GMAC0 bring-up via AON CRG.
@@ -2695,25 +2650,24 @@ pub fn driver_start() {
             const GMAC0_AXI_AHB_RST_MASK: u32 = 0x3; // bits 0 and 1
 
             // Step 1: enable AHB clock gate.
-            let _ = unsafe { wari_net_mmio_write32(AONCRG_BASE + 0x08, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(AONCRG_BASE + 0x08, ENABLE_BIT);
             // Step 2: enable AXI clock gate.
-            let _ = unsafe { wari_net_mmio_write32(AONCRG_BASE + 0x0C, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(AONCRG_BASE + 0x0C, ENABLE_BIT);
             // Step 3: deassert GMAC0 reset (clear bits 0+1).
-            let rst_cur = unsafe { wari_net_mmio_read32(AONCRG_BASE + AONRST_OFF) };
-            let _ = unsafe {
-                wari_net_mmio_write32(AONCRG_BASE + AONRST_OFF, rst_cur & !GMAC0_AXI_AHB_RST_MASK)
-            };
+            let rst_cur = host::net_mmio_read32(AONCRG_BASE + AONRST_OFF);
+            let _ =
+                host::net_mmio_write32(AONCRG_BASE + AONRST_OFF, rst_cur & !GMAC0_AXI_AHB_RST_MASK);
 
             // Verify each write landed. Tags spell 'Aon0' / 'Aon1' /
             // 'Aon8' / 'AonR' so the trace shows what's at each offset.
-            let v08 = unsafe { wari_net_mmio_read32(AONCRG_BASE + 0x08) };
-            let _ = unsafe { wari_drv_log_u32(0x416F_6E08, v08) };
-            let v0c = unsafe { wari_net_mmio_read32(AONCRG_BASE + 0x0C) };
-            let _ = unsafe { wari_drv_log_u32(0x416F_6E0C, v0c) };
-            let v38 = unsafe { wari_net_mmio_read32(AONCRG_BASE + AONRST_OFF) };
-            let _ = unsafe { wari_drv_log_u32(0x416F_6E38, v38) };
-            let v3c = unsafe { wari_net_mmio_read32(AONCRG_BASE + 0x3C) };
-            let _ = unsafe { wari_drv_log_u32(0x416F_6E3C, v3c) };
+            let v08 = host::net_mmio_read32(AONCRG_BASE + 0x08);
+            let _ = host::drv_log_u32(0x416F_6E08, v08);
+            let v0c = host::net_mmio_read32(AONCRG_BASE + 0x0C);
+            let _ = host::drv_log_u32(0x416F_6E0C, v0c);
+            let v38 = host::net_mmio_read32(AONCRG_BASE + AONRST_OFF);
+            let _ = host::drv_log_u32(0x416F_6E38, v38);
+            let v3c = host::net_mmio_read32(AONCRG_BASE + 0x3C);
+            let _ = host::drv_log_u32(0x416F_6E3C, v3c);
         }
 
         // ── GMAC1 path: SYS CRG gates + reset (Phase-1c-11) ─────
@@ -2724,27 +2678,25 @@ pub fn driver_start() {
             const GMAC1_RST_MASK: u32 = 0xC; // bits 2+3 = axi_rst, ahb_rst
 
             // Step 1: enable GMAC1 AHB clock gate.
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x184, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x184, ENABLE_BIT);
             // Step 2: enable GMAC1 AXI clock gate.
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x188, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x188, ENABLE_BIT);
             // Step 3: deassert GMAC1 resets — RMW only. A blind write
             // here would reset every device whose enum is in [64..96]
             // (DMA / security / USB / PCIe).
-            let rst_cur = unsafe { wari_net_mmio_read32(SYSCRG_BASE + SYSRST_OFF) };
-            let _ = unsafe {
-                wari_net_mmio_write32(SYSCRG_BASE + SYSRST_OFF, rst_cur & !GMAC1_RST_MASK)
-            };
+            let rst_cur = host::net_mmio_read32(SYSCRG_BASE + SYSRST_OFF);
+            let _ = host::net_mmio_write32(SYSCRG_BASE + SYSRST_OFF, rst_cur & !GMAC1_RST_MASK);
 
             // Verify each write landed. Tags 'G1RG' / 'G1RA' / 'G1Rs'
             // / 'G1Rt' (gmac1 reset assert + status).
-            let v184 = unsafe { wari_net_mmio_read32(SYSCRG_BASE + 0x184) };
-            let _ = unsafe { wari_drv_log_u32(0x4731_5247, v184) }; // 'G1RG'
-            let v188 = unsafe { wari_net_mmio_read32(SYSCRG_BASE + 0x188) };
-            let _ = unsafe { wari_drv_log_u32(0x4731_5241, v188) }; // 'G1RA'
-            let v300 = unsafe { wari_net_mmio_read32(SYSCRG_BASE + SYSRST_OFF) };
-            let _ = unsafe { wari_drv_log_u32(0x4731_5273, v300) }; // 'G1Rs'
-            let v310 = unsafe { wari_net_mmio_read32(SYSCRG_BASE + 0x310) };
-            let _ = unsafe { wari_drv_log_u32(0x4731_5274, v310) }; // 'G1Rt'
+            let v184 = host::net_mmio_read32(SYSCRG_BASE + 0x184);
+            let _ = host::drv_log_u32(0x4731_5247, v184); // 'G1RG'
+            let v188 = host::net_mmio_read32(SYSCRG_BASE + 0x188);
+            let _ = host::drv_log_u32(0x4731_5241, v188); // 'G1RA'
+            let v300 = host::net_mmio_read32(SYSCRG_BASE + SYSRST_OFF);
+            let _ = host::drv_log_u32(0x4731_5273, v300); // 'G1Rs'
+            let v310 = host::net_mmio_read32(SYSCRG_BASE + 0x310);
+            let _ = host::drv_log_u32(0x4731_5274, v310); // 'G1Rt'
         }
 
         // Build 132 — phy_intf_sel write moved EARLIER (was fired
@@ -2760,20 +2712,20 @@ pub fn driver_start() {
         {
             const SYS_SYSCON_BASE: u32 = 0x1303_0000;
             const PHY_INTF_OFFSET: u32 = 0x90;
-            let pi_pre = unsafe { wari_net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET) };
+            let pi_pre = host::net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET);
             // tag 'pIeP' (PI early Pre)
-            let _ = unsafe { wari_drv_log_u32(0x7049_4570, pi_pre) };
+            let _ = host::drv_log_u32(0x7049_4570, pi_pre);
             let pi_new = (pi_pre & !0x1C) | 0x04;
-            let _ = unsafe { wari_net_mmio_write32(SYS_SYSCON_BASE + PHY_INTF_OFFSET, pi_new) };
-            let pi_post = unsafe { wari_net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET) };
+            let _ = host::net_mmio_write32(SYS_SYSCON_BASE + PHY_INTF_OFFSET, pi_new);
+            let pi_post = host::net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET);
             // tag 'pIeN' (PI early New)
-            let _ = unsafe { wari_drv_log_u32(0x7049_454E, pi_post) };
+            let _ = host::drv_log_u32(0x7049_454E, pi_post);
         }
 
         // Re-read GMAC version — this is the line that matters.
         const GMAC_VERSION_OFFSET: u32 = 0x110;
-        let v_after = unsafe { wari_net_mmio_read32(plat::NIC_BASE + GMAC_VERSION_OFFSET) };
-        let _ = unsafe { wari_drv_log_u32(0x476D_6143, v_after) }; // 'GmaC'
+        let v_after = host::net_mmio_read32(plat::NIC_BASE + GMAC_VERSION_OFFSET);
+        let _ = host::drv_log_u32(0x476D_6143, v_after); // 'GmaC'
 
         // Phase-1c-4 — read PHY ID via the GMAC's MDIO subblock.
         //
@@ -2793,11 +2745,11 @@ pub fn driver_start() {
         // Build 130: log which PHY MDIO address we're using before
         // doing anything else, so any subsequent PHYID = 0xFFFF /
         // 0x0000 result is unambiguously diagnosable.
-        let _ = unsafe { wari_drv_log_u32(0x5061_4472, plat::PHY_ADDR) }; // 'PaDr'
+        let _ = host::drv_log_u32(0x5061_4472, plat::PHY_ADDR); // 'PaDr'
         let phyid1 = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, 2);
         let phyid2 = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, 3);
-        let _ = unsafe { wari_drv_log_u32(0x5048_5901, phyid1) }; // 'PHY\1'
-        let _ = unsafe { wari_drv_log_u32(0x5048_5902, phyid2) }; // 'PHY\2'
+        let _ = host::drv_log_u32(0x5048_5901, phyid1); // 'PHY\1'
+        let _ = host::drv_log_u32(0x5048_5902, phyid2); // 'PHY\2'
 
         // PR Phase-1c-9 — YT8531C extended-register RGMII delay config.
         //
@@ -2883,7 +2835,7 @@ pub fn driver_start() {
             YT8521_RGMII_CONFIG1_REG,
         );
         let rc1r_pre = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, YTPHY_PAGE_DATA);
-        let _ = unsafe { wari_drv_log_u32(0x5243_3152, rc1r_pre) }; // 'RC1R'
+        let _ = host::drv_log_u32(0x5243_3152, rc1r_pre); // 'RC1R'
 
         // Build 137 — full BSP PHY init restored. The three-fault
         // post-mortem of builds 124-136:
@@ -2944,14 +2896,14 @@ pub fn driver_start() {
             // rx delay lives in the low half of the delay LUT; bit 8
             // selects the +1.9 ns high half, which must be OFF.
             let cc_pre = ext_rmw(YT8521_CHIP_CONFIG_REG, 0x0000_0100, 0);
-            let _ = unsafe { wari_drv_log_u32(0x4343_3072, cc_pre) }; // 'CC0r'
+            let _ = host::drv_log_u32(0x4343_3072, cc_pre); // 'CC0r'
 
             // Step 2 — 0xA010: pad drive strength. rxc_ds = 6 (bits
             // 15:13), rxd_ds_hi = 0 (bit 12), rxd_ds_low = 3 (bits
             // 5:4). Mask 0xF030, value 0xC030. Per yt8531_set_ds
             // with the BSP LDO table (3970 uA -> 6, 2910 uA -> 3).
             let pd_pre = ext_rmw(YT8531_PAD_DRIVE_REG, 0x0000_F030, 0x0000_C030);
-            let _ = unsafe { wari_drv_log_u32(0x5044_5372, pd_pre) }; // 'PDSr'
+            let _ = host::drv_log_u32(0x5044_5372, pd_pre); // 'PDSr'
 
             // Step 3 — 0xA003: the RGMII delays. RMW only the delay
             // nibbles (13:10, 7:4, 3:0), preserving bits 15:14 and
@@ -2971,7 +2923,7 @@ pub fn driver_start() {
             YT8521_RGMII_CONFIG1_REG,
         );
         let rc1r_post = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, YTPHY_PAGE_DATA);
-        let _ = unsafe { wari_drv_log_u32(0x5243_3170, rc1r_post) }; // 'RC1p'
+        let _ = host::drv_log_u32(0x5243_3170, rc1r_post); // 'RC1p'
 
         // Force re-AN whenever the PHY config changed: the YT8531C
         // latches RGMII timing at link-up, so the new delays only
@@ -3004,8 +2956,8 @@ pub fn driver_start() {
         // Step 1 — pre-AN snapshot.
         let bc_pre = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, 0);
         let bs_pre = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, 1);
-        let _ = unsafe { wari_drv_log_u32(0x5048_5910, bc_pre) }; // 'PHY\x10'
-        let _ = unsafe { wari_drv_log_u32(0x5048_5911, bs_pre) }; // 'PHY\x11'
+        let _ = host::drv_log_u32(0x5048_5910, bc_pre); // 'PHY\x10'
+        let _ = host::drv_log_u32(0x5048_5911, bs_pre); // 'PHY\x11'
 
         // Step 2 — DON'T restart AN if it already converged.
         // Build 80 trace showed bs_pre = 0x796D (bits 2 + 5 set
@@ -3023,10 +2975,10 @@ pub fn driver_start() {
             // Tag 0x12 retains its position in the trace so the
             // boot-line layout doesn't shift; value 0xA17EAD11 =
             // 'already' marker.
-            let _ = unsafe { wari_drv_log_u32(0x5048_5912, 0xA17E_AD11) };
+            let _ = host::drv_log_u32(0x5048_5912, 0xA17E_AD11);
         } else {
             let _ = mdio_write_phy(plat::NIC_BASE, plat::PHY_ADDR, 0, 0x1200);
-            let _ = unsafe { wari_drv_log_u32(0x5048_5912, 0x0000_0000) };
+            let _ = host::drv_log_u32(0x5048_5912, 0x0000_0000);
         }
 
         // Step 3 — poll AN-complete bit. Budget 500k MDIO reads
@@ -3052,13 +3004,13 @@ pub fn driver_start() {
             bs_final = s_final;
             an_tries = tries;
         }
-        let _ = unsafe { wari_drv_log_u32(0x5048_5913, bs_final) };
-        let _ = unsafe { wari_drv_log_u32(0x5048_5914, an_tries) };
+        let _ = host::drv_log_u32(0x5048_5913, bs_final);
+        let _ = host::drv_log_u32(0x5048_5914, an_tries);
 
         // Step 4 — 1000BASE-T status (reg 0x0A): bit 11 = "1000Mb
         // full duplex resolved", bit 10 = "1000Mb half".
         let gig_status = mdio_read_phy(plat::NIC_BASE, plat::PHY_ADDR, 0x0A);
-        let _ = unsafe { wari_drv_log_u32(0x5048_5915, gig_status) };
+        let _ = host::drv_log_u32(0x5048_5915, gig_status);
 
         // PR Phase-1c-5b — GMAC HW capability + DMA bus-mode dump.
         //
@@ -3086,11 +3038,9 @@ pub fn driver_start() {
             (DMA_BUS_MODE_OFFSET, 0xD0),
             (DMA_SYS_BUS_MODE_OFF, 0xD1),
         ] {
-            // SAFETY: extern host fn; addr is inside GMAC0 window
-            // mapped + cap-validated.
-            let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + off) };
+            let v = host::net_mmio_read32(plat::NIC_BASE + off);
             let tag = 0x4857_0000 | tag_low; // 'HW\0\0' + tag_low
-            let _ = unsafe { wari_drv_log_u32(tag, v) };
+            let _ = host::drv_log_u32(tag, v);
         }
 
         // PR Phase-1c-6a — DMA channel-0 register dump. Reads
@@ -3119,10 +3069,9 @@ pub fn driver_start() {
             (0x114C, 0x4C),       // DMA_CH0_CURRENT_APP_RXDESC
             (0x1160, 0x60),       // DMA_CH0_STATUS
         ] {
-            // SAFETY: same.
-            let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + off) };
+            let v = host::net_mmio_read32(plat::NIC_BASE + off);
             let tag = 0x444D_0000 | tag_low; // 'DM\0\0' + low
-            let _ = unsafe { wari_drv_log_u32(tag, v) };
+            let _ = host::drv_log_u32(tag, v);
         }
 
         // PR Phase-1c-6b — clear the DMA soft reset.
@@ -3150,21 +3099,20 @@ pub fn driver_start() {
         const SWR_BIT: u32 = 1 << 0;
 
         let mut wait_iters = 0u32;
-        let mut bm = unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
+        let mut bm = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
         while bm & SWR_BIT != 0 && wait_iters < 100_000 {
-            bm = unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
+            bm = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
             wait_iters += 1;
         }
-        let _ = unsafe { wari_drv_log_u32(0x4253_5701, wait_iters) }; // 'BSW\1' = poll iters
-        let _ = unsafe { wari_drv_log_u32(0x4253_5702, bm) }; // 'BSW\2' = bus_mode after poll
+        let _ = host::drv_log_u32(0x4253_5701, wait_iters); // 'BSW\1' = poll iters
+        let _ = host::drv_log_u32(0x4253_5702, bm); // 'BSW\2' = bus_mode after poll
 
         if bm & SWR_BIT != 0 {
             // Force-clear by writing without bit 0.
-            let _ = unsafe {
-                wari_net_mmio_write32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL, bm & !SWR_BIT)
-            };
-            let bm2 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
-            let _ = unsafe { wari_drv_log_u32(0x4253_5703, bm2) }; // 'BSW\3' = post-force-clear
+            let _ =
+                host::net_mmio_write32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL, bm & !SWR_BIT);
+            let bm2 = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
+            let _ = host::drv_log_u32(0x4253_5703, bm2); // 'BSW\3' = post-force-clear
         }
 
         // PR Phase-1c-6c — enable SYSCRG upstream clocks.
@@ -3188,15 +3136,15 @@ pub fn driver_start() {
             (0x024u32, 0x24u32), // AHB0
             (0x180, 0x80),       // NOC_BUS_STG_AXI
         ] {
-            let pre = unsafe { wari_net_mmio_read32(SYSCRG_BASE + off) };
+            let pre = host::net_mmio_read32(SYSCRG_BASE + off);
             let tag_pre = 0x5550_0000 | tag_low; // 'UP\0\0' + low
-            let _ = unsafe { wari_drv_log_u32(tag_pre, pre) };
+            let _ = host::drv_log_u32(tag_pre, pre);
 
             if pre & ENABLE_BIT == 0 {
-                let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + off, pre | ENABLE_BIT) };
-                let post = unsafe { wari_net_mmio_read32(SYSCRG_BASE + off) };
+                let _ = host::net_mmio_write32(SYSCRG_BASE + off, pre | ENABLE_BIT);
+                let post = host::net_mmio_read32(SYSCRG_BASE + off);
                 let tag_post = 0x5570_0000 | tag_low; // 'Up\0\0' + low
-                let _ = unsafe { wari_drv_log_u32(tag_post, post) };
+                let _ = host::drv_log_u32(tag_post, post);
             }
         }
 
@@ -3212,24 +3160,24 @@ pub fn driver_start() {
         {
             const AON_SYSCON_BASE: u32 = 0x1701_0000;
             const PHY_INTF_OFFSET: u32 = 0x0C;
-            let pi_pre = unsafe { wari_net_mmio_read32(AON_SYSCON_BASE + PHY_INTF_OFFSET) };
-            let _ = unsafe { wari_drv_log_u32(0x5049_5F50, pi_pre) }; // 'PI_P' pre
+            let pi_pre = host::net_mmio_read32(AON_SYSCON_BASE + PHY_INTF_OFFSET);
+            let _ = host::drv_log_u32(0x5049_5F50, pi_pre); // 'PI_P' pre
             let pi_new = (pi_pre & !(0x7 << 18)) | (0x1 << 18);
-            let _ = unsafe { wari_net_mmio_write32(AON_SYSCON_BASE + PHY_INTF_OFFSET, pi_new) };
-            let pi_post = unsafe { wari_net_mmio_read32(AON_SYSCON_BASE + PHY_INTF_OFFSET) };
-            let _ = unsafe { wari_drv_log_u32(0x5049_5F4E, pi_post) }; // 'PI_N' new
+            let _ = host::net_mmio_write32(AON_SYSCON_BASE + PHY_INTF_OFFSET, pi_new);
+            let pi_post = host::net_mmio_read32(AON_SYSCON_BASE + PHY_INTF_OFFSET);
+            let _ = host::drv_log_u32(0x5049_5F4E, pi_post); // 'PI_N' new
         }
         #[cfg(feature = "gmac1")]
         {
             const SYS_SYSCON_BASE: u32 = 0x1303_0000;
             const PHY_INTF_OFFSET: u32 = 0x90;
-            let pi_pre = unsafe { wari_net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET) };
-            let _ = unsafe { wari_drv_log_u32(0x5049_5F50, pi_pre) }; // 'PI_P' pre
-                                                                      // Bits[4:2] = mode; mask 0x1C, RGMII = 0b001 << 2 = 0x04.
+            let pi_pre = host::net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET);
+            let _ = host::drv_log_u32(0x5049_5F50, pi_pre); // 'PI_P' pre
+                                                            // Bits[4:2] = mode; mask 0x1C, RGMII = 0b001 << 2 = 0x04.
             let pi_new = (pi_pre & !0x1C) | 0x04;
-            let _ = unsafe { wari_net_mmio_write32(SYS_SYSCON_BASE + PHY_INTF_OFFSET, pi_new) };
-            let pi_post = unsafe { wari_net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET) };
-            let _ = unsafe { wari_drv_log_u32(0x4731_5070, pi_post) }; // 'G1Pp'
+            let _ = host::net_mmio_write32(SYS_SYSCON_BASE + PHY_INTF_OFFSET, pi_new);
+            let pi_post = host::net_mmio_read32(SYS_SYSCON_BASE + PHY_INTF_OFFSET);
+            let _ = host::drv_log_u32(0x4731_5070, pi_post); // 'G1Pp'
         }
 
         // PR Phase-1c-6d — enable the rest of GMAC0's datapath
@@ -3256,31 +3204,31 @@ pub fn driver_start() {
             const AONCRG_BASE_2: u32 = 0x1700_0000;
 
             // AON datapath: tx GMUX with mux=0 (parent gmac0_gtxclk)
-            let _ = unsafe { wari_net_mmio_write32(AONCRG_BASE_2 + 0x14, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(AONCRG_BASE_2 + 0x14, ENABLE_BIT);
             // AON: gmac0_rx MUX (id 7) — bit 31 enable + mux=0 (rgmii_rxin)
-            let _ = unsafe { wari_net_mmio_write32(AONCRG_BASE_2 + 0x1C, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(AONCRG_BASE_2 + 0x1C, ENABLE_BIT);
             // AON: rx_inv bit 30 set for RGMII
-            let _ = unsafe { wari_net_mmio_write32(AONCRG_BASE_2 + 0x20, 0x4000_0000) };
+            let _ = host::net_mmio_write32(AONCRG_BASE_2 + 0x20, 0x4000_0000);
 
             // SYS: gtxclk = enable + divider 5 (PLL0 1000MHz / 5 = 200MHz)
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1B0, ENABLE_BIT | 0x5) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1B0, ENABLE_BIT | 0x5);
             // SYS: ptp = enable + divider 10
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1B4, ENABLE_BIT | 0xA) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1B4, ENABLE_BIT | 0xA);
             // SYS: phy MDC = enable + divider 30 (~16MHz)
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1B8, ENABLE_BIT | 0x1E) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1B8, ENABLE_BIT | 0x1E);
             // SYS: gtxc gate (parent gmac0_gtxclk)
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1BC, ENABLE_BIT) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1BC, ENABLE_BIT);
 
             // Verify-read each. Tags 'AOn' / 'SyS' + low byte.
             for off in [0x08u32, 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x20] {
-                let v = unsafe { wari_net_mmio_read32(AONCRG_BASE_2 + off) };
+                let v = host::net_mmio_read32(AONCRG_BASE_2 + off);
                 let tag = 0x414F_6E00 | (off & 0xFF); // 'AOn\0' + low
-                let _ = unsafe { wari_drv_log_u32(tag, v) };
+                let _ = host::drv_log_u32(tag, v);
             }
             for off in [0x1B0u32, 0x1B4, 0x1B8, 0x1BC] {
-                let v = unsafe { wari_net_mmio_read32(SYSCRG_BASE + off) };
+                let v = host::net_mmio_read32(SYSCRG_BASE + off);
                 let tag = 0x5379_5300 | (off & 0xFF); // 'SyS\0' + low
-                let _ = unsafe { wari_drv_log_u32(tag, v) };
+                let _ = host::drv_log_u32(tag, v);
             }
         }
 
@@ -3315,27 +3263,27 @@ pub fn driver_start() {
         #[cfg(feature = "gmac1")]
         {
             // gmac1_gtxclk @ +0x190 — div 12 (golden).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x190, 0x0000_000C) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x190, 0x0000_000C);
             // gmac1_rmii_rtx @ +0x194 — div 1 (golden; feeds tx mux parent 1).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x194, 0x0000_0001) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x194, 0x0000_0001);
             // gmac1_ptp @ +0x198 — en + div 10 (already matched golden).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x198, ENABLE_BIT | 0xA) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x198, ENABLE_BIT | 0xA);
             // gmac1_rx @ +0x19C — 0x20 (golden). NOT bit31: builds
             // 125-135 wrote ENABLE_BIT here and it silently read back
             // as 0. Linux's working value has no bit31 at all.
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x19C, 0x0000_0020) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x19C, 0x0000_0020);
             // gmac1_rx_inv @ +0x1A0 — bit30 (already matched golden).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1A0, 0x4000_0000) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1A0, 0x4000_0000);
             // gmac1_tx GMUX @ +0x1A4 — en + mux parent 1 (golden).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1A4, 0x8100_0000) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1A4, 0x8100_0000);
             // gmac1_tx_inv @ +0x1A8 — bit30 (golden).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1A8, 0x4000_0000) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1A8, 0x4000_0000);
             // gmac1_gtxc @ +0x1AC — en + 0x20 (golden).
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1AC, ENABLE_BIT | 0x20) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1AC, ENABLE_BIT | 0x20);
             // Shared MDC root @ +0x1B8 — Wari's en+div30 kept: MDIO
             // is proven working under Wari (PHYID reads OK). Linux
             // runs 0x0A here; both work, don't touch what works.
-            let _ = unsafe { wari_net_mmio_write32(SYSCRG_BASE + 0x1B8, ENABLE_BIT | 0x1E) };
+            let _ = host::net_mmio_write32(SYSCRG_BASE + 0x1B8, ENABLE_BIT | 0x1E);
 
             // Verify-read: full GMAC1 cluster incl. the previously
             // unlogged 0x18C (gmac_src, U-Boot-owned, golden = 2)
@@ -3345,38 +3293,35 @@ pub fn driver_start() {
                 0x184u32, 0x188, 0x18C, 0x190, 0x194, 0x198, 0x19C, 0x1A0, 0x1A4, 0x1A8, 0x1AC,
                 0x1B8,
             ] {
-                let v = unsafe { wari_net_mmio_read32(SYSCRG_BASE + off) };
+                let v = host::net_mmio_read32(SYSCRG_BASE + off);
                 let tag = 0x5379_3100 | (off & 0xFF); // 'Sy1\0' + low
-                let _ = unsafe { wari_drv_log_u32(tag, v) };
+                let _ = host::drv_log_u32(tag, v);
             }
         }
 
         // Retry the DMA soft-reset clear now that upstream is on.
         let mut wait_iters_2 = 0u32;
-        let mut bm_2 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
+        let mut bm_2 = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
         while bm_2 & SWR_BIT != 0 && wait_iters_2 < 100_000 {
-            bm_2 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
+            bm_2 = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
             wait_iters_2 += 1;
         }
-        let _ = unsafe { wari_drv_log_u32(0x5257_5201, wait_iters_2) }; // 'RWR\1' = retry iters
-        let _ = unsafe { wari_drv_log_u32(0x5257_5202, bm_2) }; // 'RWR\2' = bus_mode after retry
+        let _ = host::drv_log_u32(0x5257_5201, wait_iters_2); // 'RWR\1' = retry iters
+        let _ = host::drv_log_u32(0x5257_5202, bm_2); // 'RWR\2' = bus_mode after retry
 
         // If still set even after upstream clocks: trigger a
         // fresh SWR cycle (write 1) so the engine restarts the
         // reset with clocks now running.
         if bm_2 & SWR_BIT != 0 {
-            let _ = unsafe {
-                wari_net_mmio_write32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL, SWR_BIT)
-            };
+            let _ = host::net_mmio_write32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL, SWR_BIT);
             let mut tries_3 = 0u32;
-            let mut bm_3 =
-                unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
+            let mut bm_3 = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
             while bm_3 & SWR_BIT != 0 && tries_3 < 100_000 {
-                bm_3 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL) };
+                bm_3 = host::net_mmio_read32(plat::NIC_BASE + DMA_BUS_MODE_OFFSET_FULL);
                 tries_3 += 1;
             }
-            let _ = unsafe { wari_drv_log_u32(0x5257_5203, tries_3) }; // 'RWR\3' = re-trigger iters
-            let _ = unsafe { wari_drv_log_u32(0x5257_5204, bm_3) };
+            let _ = host::drv_log_u32(0x5257_5203, tries_3); // 'RWR\3' = re-trigger iters
+            let _ = host::drv_log_u32(0x5257_5204, bm_3);
         }
 
         // Final dump of 4 representative DMA channel-0 regs to
@@ -3387,9 +3332,9 @@ pub fn driver_start() {
             (0x1108, 0x88),       // RX_CONTROL
             (0x1160, 0xE0),       // STATUS
         ] {
-            let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + off) };
+            let v = host::net_mmio_read32(plat::NIC_BASE + off);
             let tag = 0x4332_0000 | tag_low; // 'C2\0' + low
-            let _ = unsafe { wari_drv_log_u32(tag, v) };
+            let _ = host::drv_log_u32(tag, v);
         }
 
         // ADR-002 step 1 — the kernel attaches both rings: it claims
@@ -3406,21 +3351,18 @@ pub fn driver_start() {
         // attached must be refused (it would walk the reset list
         // address, 0). Part of the INV-25 self-check below; if it is
         // accepted, bring-up stops here.
-        let rc_early = unsafe {
-            wari_net_mmio_write32(plat::NIC_BASE + 0x1108, 0x0001_0000 | (VF2_RBSZ << 1) | 1)
-        };
-        let _ = unsafe { wari_drv_log_u32(0x444D_4165, rc_early as u32) }; // 'DMAe'
+        let rc_early =
+            host::net_mmio_write32(plat::NIC_BASE + 0x1108, 0x0001_0000 | (VF2_RBSZ << 1) | 1);
+        let _ = host::drv_log_u32(0x444D_4165, rc_early as u32); // 'DMAe'
         if rc_early != HOST_E_INVAL {
             return;
         }
-        let rc_attach_tx = unsafe { wari_nic_attach_ring(RING_TX) };
-        let rc_attach_rx = unsafe { wari_nic_attach_ring(RING_RX) };
-        let _ = unsafe {
-            wari_drv_log_u32(
-                0x5267_4174,
-                ((rc_attach_tx as u32) << 16) | (rc_attach_rx as u32 & 0xFFFF),
-            )
-        };
+        let rc_attach_tx = host::nic_attach_ring(RING_TX);
+        let rc_attach_rx = host::nic_attach_ring(RING_RX);
+        let _ = host::drv_log_u32(
+            0x5267_4174,
+            ((rc_attach_tx as u32) << 16) | (rc_attach_rx as u32 & 0xFFFF),
+        );
         if rc_attach_tx != 0 || rc_attach_rx != 0 {
             return;
         }
@@ -3434,9 +3376,9 @@ pub fn driver_start() {
             (0x112C, 0xBC),       // TX_RING_LEN
             (0x1130, 0xC0),       // RX_RING_LEN
         ] {
-            let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + off) };
+            let v = host::net_mmio_read32(plat::NIC_BASE + off);
             let tag = 0x4456_0000 | tag_low; // 'DV\0\0' + low
-            let _ = unsafe { wari_drv_log_u32(tag, v) };
+            let _ = host::drv_log_u32(tag, v);
         }
 
         // PR Phase-1c-6f — populate one TX descriptor with a
@@ -3457,8 +3399,10 @@ pub fn driver_start() {
         // linear-memory offset; 'PKTo' logs its answer.
         fill_first_pkt();
         let pkt_off = core::ptr::addr_of!(VF2_FIRST_PKT) as u32;
-        let rc_pkt = unsafe { wari_nic_dma_set_buf(RING_TX, 0, pkt_off, 64) };
-        let _ = unsafe { wari_drv_log_u32(0x504B_546F, rc_pkt as u32) }; // 'PKTo'
+        // SAFETY: INV-25, INV-32. `VF2_FIRST_PKT` is a static filled once
+        // above and never written again; the device only reads it.
+        let rc_pkt = unsafe { host::nic_dma_set_buf(RING_TX, 0, pkt_off, 64) };
+        let _ = host::drv_log_u32(0x504B_546F, rc_pkt as u32); // 'PKTo'
 
         // Build 134 — MAC_RXQ_CTRL0 (0x00A0) bits[1:0] = RXQ0EN.
         // Linux dwmac4_rx_queue_enable() writes 0b10 (DCB mode = 2)
@@ -3468,9 +3412,9 @@ pub fn driver_start() {
         // Moving the write to right before MAC_CONFIG fixes the
         // ordering. Verify-read tag 'RXQ0' (0x52585130) immediately
         // confirms whether the value sticks this time.
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x0A0, 0x0000_0002) };
-        let rxq_early = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x0A0) };
-        let _ = unsafe { wari_drv_log_u32(0x5258_5130, rxq_early) }; // 'RXQ0' early
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x0A0, 0x0000_0002);
+        let rxq_early = host::net_mmio_read32(plat::NIC_BASE + 0x0A0);
+        let _ = host::drv_log_u32(0x5258_5130, rxq_early); // 'RXQ0' early
 
         // MAC_CONFIG = 0x0000_2003 (DM | TE | RE) — full-duplex +
         // enable transmit + enable receive. Build 121: added DM
@@ -3478,13 +3422,12 @@ pub fn driver_start() {
         // 1Gbps full-duplex links. Default DM=0 is half-duplex
         // which causes the MAC to misinterpret incoming frames
         // as collisions on a switched link.
-        // SAFETY: extern host fn into kernel net_mmio surface.
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x000, 0x2003) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE /* MAC_CONFIG, +0x000 */, 0x2003);
 
         // DMA_CH0_TX_CONTROL: set ST (bit 0) — start transmit.
         // Default TXPBL = 1 (lower bits 21:16). Use 0x0010_0001
         // (TXPBL=1, ST=1).
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1104, 0x0010_0001) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1104, 0x0010_0001);
         // DMA_CH0_RX_CONTROL is started further down, once the RX
         // descriptors are armed. (Up to build 184 SR was set here,
         // over an empty ring, and the engine sat in RBU until the
@@ -3494,7 +3437,7 @@ pub fn driver_start() {
 
         // Tail pointer: descriptor[1] (one past the last ready
         // descriptor). DWMAC starts processing when current != tail.
-        let _ = unsafe { wari_nic_ring_kick(RING_TX, 1) };
+        let _ = host::nic_ring_kick(RING_TX, 1);
 
         // Verify-read post-write state.
         for (off, tag_low) in [
@@ -3504,15 +3447,15 @@ pub fn driver_start() {
             (0x1120, 0xCC),      // TX_TAIL
             (0x1160, 0xD0),      // DMA_CH0_STATUS
         ] {
-            let v = unsafe { wari_net_mmio_read32(plat::NIC_BASE + off) };
+            let v = host::net_mmio_read32(plat::NIC_BASE + off);
             let tag = 0x4754_0000 | tag_low; // 'GT\0\0' + low
-            let _ = unsafe { wari_drv_log_u32(tag, v) };
+            let _ = host::drv_log_u32(tag, v);
         }
 
         // Read TDES3 of descriptor[0] back to see if DMA cleared the
         // OWN bit (= packet sent).
         let tdes3 = vf2_desc_status(RING_TX, 0);
-        let _ = unsafe { wari_drv_log_u32(0x5444_4533, tdes3) }; // 'TDE3'
+        let _ = host::drv_log_u32(0x5444_4533, tdes3); // 'TDE3'
 
         // PR Phase-1c-6g — populate RX ring + set RBSZ.
         //
@@ -3538,9 +3481,12 @@ pub fn driver_start() {
         // stopped (nothing can hand it back in between), and test the
         // span checks on descriptor 1, which is still free.
         let arm = |i: usize| -> bool {
-            // SAFETY: addr-of on a module static; extern host fn.
+            // SAFETY: INV-32. `addr_of!` forms no reference; the index
+            // expression on the static needs the unsafe block.
             let buf_off = unsafe { core::ptr::addr_of!(VF2_RX_BUFS.bufs[i]) as u32 };
-            unsafe { wari_nic_dma_set_buf(RING_RX, i as u32, buf_off, VF2_RBSZ) == 0 }
+            // SAFETY: INV-25, INV-32. `VF2_RX_BUFS.bufs[i]`, a static rx
+            // buffer read only after the device clears OWN on descriptor i.
+            unsafe { host::nic_dma_set_buf(RING_RX, i as u32, buf_off, VF2_RBSZ) == 0 }
         };
         let mut armed = arm(0) as u32;
         if vf2_inv25_self_check().is_err() {
@@ -3549,30 +3495,30 @@ pub fn driver_start() {
         for i in 1..VF2_RING_LEN {
             armed += arm(i) as u32;
         }
-        let _ = unsafe { wari_drv_log_u32(0x5258_6172, armed) }; // 'RXar'
+        let _ = host::drv_log_u32(0x5258_6172, armed); // 'RXar'
 
         // Start RX: (1 << 0)=SR | (1536 << 1)=RBSZ | (1 << 16)=RXPBL
         let rx_ctrl = 0x0001_0000u32 | (VF2_RBSZ << 1) | 0x1;
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1108, rx_ctrl) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1108, rx_ctrl);
 
         // RX tail = end of the ring = "all 16 descs are armed".
-        let _ = unsafe { wari_nic_ring_kick(RING_RX, VF2_RING_LEN as u32) };
+        let _ = host::nic_ring_kick(RING_RX, VF2_RING_LEN as u32);
 
         // Verify reads.
-        let rx_ctrl_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1108) };
-        let _ = unsafe { wari_drv_log_u32(0x5258_43E0, rx_ctrl_rb) }; // 'RXC\xE0'
+        let rx_ctrl_rb = host::net_mmio_read32(plat::NIC_BASE + 0x1108);
+        let _ = host::drv_log_u32(0x5258_43E0, rx_ctrl_rb); // 'RXC\xE0'
 
-        let rx_tail_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1128) };
-        let _ = unsafe { wari_drv_log_u32(0x5258_43E1, rx_tail_rb) }; // 'RXC\xE1'
+        let rx_tail_rb = host::net_mmio_read32(plat::NIC_BASE + 0x1128);
+        let _ = host::drv_log_u32(0x5258_43E1, rx_tail_rb); // 'RXC\xE1'
 
         // Read DMA_CH0_STATUS again — bit 7 (RBU) should clear.
-        let status_2 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1160) };
-        let _ = unsafe { wari_drv_log_u32(0x5374_4132, status_2) }; // 'StA2'
+        let status_2 = host::net_mmio_read32(plat::NIC_BASE + 0x1160);
+        let _ = host::drv_log_u32(0x5374_4132, status_2); // 'StA2'
 
         // Read RDES3 of descriptor[0] — OWN bit should still be
         // set (no frame received yet, DMA owns the buffer).
         let rdes3_0 = vf2_desc_status(RING_RX, 0);
-        let _ = unsafe { wari_drv_log_u32(0x5244_4533, rdes3_0) }; // 'RDE3'
+        let _ = host::drv_log_u32(0x5244_4533, rdes3_0); // 'RDE3'
 
         // PR Phase-1c-6h — clear sticky DMA_CH0_STATUS bits and
         // wait briefly to see if any frame arrives (broadcast
@@ -3585,7 +3531,7 @@ pub fn driver_start() {
         // re-read STATUS, the RX descriptor, and the
         // DMA_CH0_CURRENT_APP_RXDESC pointer to see what the
         // engine is doing.
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF);
 
         // Crude busy-wait — ~10 million NIC-base reads ≈ tens of
         // ms wall-clock. Plenty of time for a few RX frames in
@@ -3596,20 +3542,24 @@ pub fn driver_start() {
         }
 
         // Post-wait diagnostics. Tags 'PoSt' family.
-        let post_status = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1160) };
-        let _ = unsafe { wari_drv_log_u32(0x506F_5301, post_status) }; // PoS\1
+        let post_status = host::net_mmio_read32(plat::NIC_BASE + 0x1160);
+        let _ = host::drv_log_u32(0x506F_5301, post_status); // PoS\1
 
-        let post_rx_curr = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x114C) };
-        let _ = unsafe { wari_drv_log_u32(0x506F_5302, post_rx_curr) }; // PoS\2 (current RX descriptor pointer)
+        let post_rx_curr = host::net_mmio_read32(plat::NIC_BASE + 0x114C);
+        let _ = host::drv_log_u32(0x506F_5302, post_rx_curr); // PoS\2 (current RX descriptor pointer)
 
         let post_rdes3_0 = vf2_desc_status(RING_RX, 0);
-        let _ = unsafe { wari_drv_log_u32(0x506F_5303, post_rdes3_0) }; // PoS\3
+        let _ = host::drv_log_u32(0x506F_5303, post_rdes3_0); // PoS\3
 
         // If a frame arrived, the buffer's first 4 bytes are the
         // start of the Ethernet header (dst MAC bytes 0..3). Log
         // them so we can recognise the sender at a glance.
+        // SAFETY: INV-32. A 4-byte read inside this module's
+        // `VF2_RX_BUFS`; any bit pattern is a valid `u32`. Diagnostic
+        // only: the engine may still own the buffer (INV-25), so the
+        // value can be stale.
         let frame_word0 = unsafe { (VF2_RX_BUFS.bufs[0].as_ptr() as *const u32).read_unaligned() };
-        let _ = unsafe { wari_drv_log_u32(0x506F_5304, frame_word0) }; // PoS\4 first 4B of buf
+        let _ = host::drv_log_u32(0x506F_5304, frame_word0); // PoS\4 first 4B of buf
 
         // PR Phase-1c-6i — bypass the MAC's address filter.
         //
@@ -3651,11 +3601,11 @@ pub fn driver_start() {
         let mac_hi: u32 = 0x8000_8440;
         #[cfg(feature = "gmac1")]
         let mac_hi: u32 = 0x8000_8540;
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x300, mac_hi) };
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x304, mac_lo) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x300, mac_hi);
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x304, mac_lo);
 
         // MAC_PACKET_FILTER: PR bit 0 = promiscuous (accept all).
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x008, 0x0000_0001) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x008, 0x0000_0001);
 
         // Build 133 — MAC_RXQ_CTRL0 (0x00A0) bits[1:0] = RXQ0EN.
         // After reset this register is 0x00000000, meaning RXQ0 is
@@ -3672,39 +3622,43 @@ pub fn driver_start() {
         //
         // Value 0x00000002 = RXQ0EN[1:0] = 10 (DCB), all other
         // queues left disabled (we only use RXQ0).
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x0A0, 0x0000_0002) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x0A0, 0x0000_0002);
 
         // Verify-read.
-        let mac_hi_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x300) };
-        let mac_lo_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x304) };
-        let pf_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x008) };
-        let rxq_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x0A0) };
-        let _ = unsafe { wari_drv_log_u32(0x4D41_4348, mac_hi_rb) }; // 'MACH'
-        let _ = unsafe { wari_drv_log_u32(0x4D41_434C, mac_lo_rb) }; // 'MACL'
-        let _ = unsafe { wari_drv_log_u32(0x4D41_4346, pf_rb) }; // 'MACF'
-        let _ = unsafe { wari_drv_log_u32(0x5258_5130, rxq_rb) }; // 'RXQ0'
+        let mac_hi_rb = host::net_mmio_read32(plat::NIC_BASE + 0x300);
+        let mac_lo_rb = host::net_mmio_read32(plat::NIC_BASE + 0x304);
+        let pf_rb = host::net_mmio_read32(plat::NIC_BASE + 0x008);
+        let rxq_rb = host::net_mmio_read32(plat::NIC_BASE + 0x0A0);
+        let _ = host::drv_log_u32(0x4D41_4348, mac_hi_rb); // 'MACH'
+        let _ = host::drv_log_u32(0x4D41_434C, mac_lo_rb); // 'MACL'
+        let _ = host::drv_log_u32(0x4D41_4346, pf_rb); // 'MACF'
+        let _ = host::drv_log_u32(0x5258_5130, rxq_rb); // 'RXQ0'
 
         // Clear status sticky bits again, longer wait.
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF);
         let mut spin2 = 0u32;
         while spin2 < 20_000_000 {
             spin2 += 1;
         }
 
         // Second-look diagnostics. Tags 'Wt2_' family.
-        let st2 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1160) };
-        let _ = unsafe { wari_drv_log_u32(0x5774_3201, st2) };
+        let st2 = host::net_mmio_read32(plat::NIC_BASE + 0x1160);
+        let _ = host::drv_log_u32(0x5774_3201, st2);
 
         // Walk the first 4 RX descriptors looking for OWN cleared.
         for i in 0..4u32 {
             let r = vf2_desc_status(RING_RX, i as usize);
             let tag = 0x5774_3300 | i;
-            let _ = unsafe { wari_drv_log_u32(tag, r) };
+            let _ = host::drv_log_u32(tag, r);
         }
 
         // Also dump first 4 bytes of buffer 0 again.
+        // SAFETY: INV-32. A 4-byte read inside this module's
+        // `VF2_RX_BUFS`; any bit pattern is a valid `u32`. Diagnostic
+        // only: the engine may still own the buffer (INV-25), so the
+        // value can be stale.
         let w2 = unsafe { (VF2_RX_BUFS.bufs[0].as_ptr() as *const u32).read_unaligned() };
-        let _ = unsafe { wari_drv_log_u32(0x5774_3204, w2) };
+        let _ = host::drv_log_u32(0x5774_3204, w2);
 
         // PR Phase-1c-6j — configure MTL RX queue 0.
         //
@@ -3733,26 +3687,26 @@ pub fn driver_start() {
         const MTL_RXQ0_OP_MODE: u32 = 0xD30;
         // TX: TSF | TXQEN=10b (enabled) | TQS=0x7F
         let tx_q_op = (1u32 << 1) | (0b10 << 2) | (0x7F << 16);
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + MTL_TXQ0_OP_MODE, tx_q_op) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + MTL_TXQ0_OP_MODE, tx_q_op);
         // RX: RSF | RQS=7
         let rx_q_op = (1u32 << 5) | (7 << 8);
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + MTL_RXQ0_OP_MODE, rx_q_op) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + MTL_RXQ0_OP_MODE, rx_q_op);
 
         // Verify-read.
-        let txq_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + MTL_TXQ0_OP_MODE) };
-        let rxq_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + MTL_RXQ0_OP_MODE) };
-        let _ = unsafe { wari_drv_log_u32(0x4D54_4C54, txq_rb) }; // 'MTLT'
-        let _ = unsafe { wari_drv_log_u32(0x4D54_4C52, rxq_rb) }; // 'MTLR'
+        let txq_rb = host::net_mmio_read32(plat::NIC_BASE + MTL_TXQ0_OP_MODE);
+        let rxq_rb = host::net_mmio_read32(plat::NIC_BASE + MTL_RXQ0_OP_MODE);
+        let _ = host::drv_log_u32(0x4D54_4C54, txq_rb); // 'MTLT'
+        let _ = host::drv_log_u32(0x4D54_4C52, rxq_rb); // 'MTLR'
 
         // Long wait, re-check.
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF);
         let mut spin3 = 0u32;
         while spin3 < 30_000_000 {
             spin3 += 1;
         }
 
-        let st3 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1160) };
-        let _ = unsafe { wari_drv_log_u32(0x5774_3301, st3) }; // Wt3\1
+        let st3 = host::net_mmio_read32(plat::NIC_BASE + 0x1160);
+        let _ = host::drv_log_u32(0x5774_3301, st3); // Wt3\1
 
         // Walk all 16 RX descs looking for OWN cleared.
         for i in 0..16u32 {
@@ -3760,15 +3714,20 @@ pub fn driver_start() {
             // Only log if changed (not still 0xC1000000).
             if r != 0xC100_0000 {
                 let tag = 0x5230_0000 | (i & 0xFF);
-                let _ = unsafe { wari_drv_log_u32(tag, r) };
+                let _ = host::drv_log_u32(tag, r);
             }
         }
 
         // Final: dump first 4 bytes of buf 0 + buf 1.
+        // SAFETY: INV-32. A 4-byte read inside this module's
+        // `VF2_RX_BUFS`; any bit pattern is a valid `u32`. Diagnostic
+        // only: the engine may still own the buffer (INV-25), so the
+        // value can be stale.
         let f0 = unsafe { (VF2_RX_BUFS.bufs[0].as_ptr() as *const u32).read_unaligned() };
+        // SAFETY: INV-32, as above.
         let f1 = unsafe { (VF2_RX_BUFS.bufs[1].as_ptr() as *const u32).read_unaligned() };
-        let _ = unsafe { wari_drv_log_u32(0x4275_4630, f0) }; // 'BuF0'
-        let _ = unsafe { wari_drv_log_u32(0x4275_4631, f1) }; // 'BuF1'
+        let _ = host::drv_log_u32(0x4275_4630, f0); // 'BuF0'
+        let _ = host::drv_log_u32(0x4275_4631, f1); // 'BuF1'
 
         // PR Phase-1c-6k — DMA RX IRQ enable + RPF + send a 2nd ARP
         // to generate traffic, then re-check.
@@ -3781,7 +3740,7 @@ pub fn driver_start() {
         // Without this set, status bits like RI may not assert
         // even when the engine IS receiving frames.
         let ie = (1u32 << 0) | (1 << 6) | (1 << 14) | (1 << 15);
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1134, ie) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1134, ie);
 
         // Re-write DMA_CH0_RX_CONTROL with RPF (bit 31) set —
         // forces the RX descriptor processor to poll continuously
@@ -3789,40 +3748,46 @@ pub fn driver_start() {
         // braces in case our tail-pointer write didn't kick the
         // engine out of idle.
         let rx_ctrl_rpf = 0x8000_0000u32 | 0x0001_0000 | (1536u32 << 1) | 0x1;
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1108, rx_ctrl_rpf) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1108, rx_ctrl_rpf);
 
         // Re-fire a TX broadcast ARP so any switch/AP/router on
         // the LAN responds and we get RX traffic in our wait
         // window. Reuse VF2_FIRST_PKT — descriptor 1.
-        let _ = unsafe { wari_nic_dma_set_buf(RING_TX, 1, pkt_off, 64) };
+        // SAFETY: INV-25, INV-32. Same read-only static frame as
+        // descriptor 0 above.
+        let _ = unsafe { host::nic_dma_set_buf(RING_TX, 1, pkt_off, 64) };
         // Update TX tail pointer to descriptor[2].
-        let _ = unsafe { wari_nic_ring_kick(RING_TX, 2) };
+        let _ = host::nic_ring_kick(RING_TX, 2);
 
         // Verify-reads.
-        let ie_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1134) };
-        let rxc_rb = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1108) };
-        let _ = unsafe { wari_drv_log_u32(0x4945_4E54, ie_rb) }; // 'IENT'
-        let _ = unsafe { wari_drv_log_u32(0x5258_4332, rxc_rb) }; // 'RXC2'
+        let ie_rb = host::net_mmio_read32(plat::NIC_BASE + 0x1134);
+        let rxc_rb = host::net_mmio_read32(plat::NIC_BASE + 0x1108);
+        let _ = host::drv_log_u32(0x4945_4E54, ie_rb); // 'IENT'
+        let _ = host::drv_log_u32(0x5258_4332, rxc_rb); // 'RXC2'
 
         // Long wait, last check.
-        let _ = unsafe { wari_net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF) };
+        let _ = host::net_mmio_write32(plat::NIC_BASE + 0x1160, 0x0000_FFFF);
         let mut spin4 = 0u32;
         while spin4 < 50_000_000 {
             spin4 += 1;
         }
 
-        let st4 = unsafe { wari_net_mmio_read32(plat::NIC_BASE + 0x1160) };
-        let _ = unsafe { wari_drv_log_u32(0x5374_3401, st4) }; // 'St4\1'
+        let st4 = host::net_mmio_read32(plat::NIC_BASE + 0x1160);
+        let _ = host::drv_log_u32(0x5374_3401, st4); // 'St4\1'
 
         for i in 0..16u32 {
             let r = vf2_desc_status(RING_RX, i as usize);
             if r != 0xC100_0000 {
                 let tag = 0x5234_0000 | (i & 0xFF);
-                let _ = unsafe { wari_drv_log_u32(tag, r) };
+                let _ = host::drv_log_u32(tag, r);
             }
         }
+        // SAFETY: INV-32. A 4-byte read inside this module's
+        // `VF2_RX_BUFS`; any bit pattern is a valid `u32`. Diagnostic
+        // only: the engine may still own the buffer (INV-25), so the
+        // value can be stale.
         let f0_2 = unsafe { (VF2_RX_BUFS.bufs[0].as_ptr() as *const u32).read_unaligned() };
-        let _ = unsafe { wari_drv_log_u32(0x4275_4632, f0_2) }; // 'BuF2'
+        let _ = host::drv_log_u32(0x4275_4632, f0_2); // 'BuF2'
 
         // PR Phase-1c-7 — wire smoltcp on top of the GMAC bring-up.
         //
@@ -3862,8 +3827,7 @@ pub fn driver_start() {
             | ((mac[2] as u32) << 16)
             | ((mac[3] as u32) << 24);
         let mac_high = (mac[4] as u32) | ((mac[5] as u32) << 8);
-        // SAFETY: extern host fn. Kernel cap-checks Net+WRITE.
-        let _ = unsafe { wari_nic_set_mac(mac_low, mac_high) };
+        let _ = host::nic_set_mac(mac_low, mac_high);
 
         // Build-129 net-diag: boot-time register snapshot. Fires once
         // at end of init so the operator sees the full RX-path state
@@ -3888,47 +3852,6 @@ pub fn driver_start() {
     //
     // Phase-1c GMAC work replaces this scaffold by *actually
     // using* the imports for real hardware.
-}
-
-// Keep the qemu-side host-fn imports alive in the vf2 binary so
-// its manifest still cross-checks. Each static is a function-
-// pointer reference — LTO retains the symbol; nobody invokes it.
-// See driver_start vf2 branch for the why.
-#[cfg(feature = "vf2")]
-mod vf2_keep_imports {
-    use super::*;
-    #[used]
-    static A: unsafe extern "C" fn(u32, u32) -> i32 = wari_net_mmio_write32;
-    #[used]
-    static B: unsafe extern "C" fn(u32) -> u32 = wari_net_mmio_read32;
-    #[used]
-    static C: unsafe extern "C" fn(u32, u32) -> i32 = wari_nic_set_mac;
-    #[used]
-    static D: unsafe extern "C" fn(u32, u32, u32, u32) -> i32 = wari_nic_attach_queue;
-    #[used]
-    static E: unsafe extern "C" fn(u32) -> i32 = wari_nic_queue_notify;
-    // `drv_trace_u32`: the per-frame trace call sites are now gated behind
-    // `net-diag` (a release console stays quiet), so a release vf2 build
-    // has no live call site to retain the import. Pin it here — same
-    // idiom as the others — so the manifest's bidirectional check still
-    // passes. A net-diag build additionally calls it for real.
-    #[used]
-    static G: unsafe extern "C" fn(u32, u32) -> i32 = wari_drv_trace_u32;
-}
-
-// Mirror image of vf2_keep_imports: the per-frame trace call sites
-// (dPrb / rXFr / rXTl / rXCn / rXCe / rXDr / tXTr) live in the
-// vf2-only GMAC module, so the QEMU wasm would otherwise drop the
-// `drv_trace_u32` import and the sign-tool's bidirectional check
-// ("manifest declares an import the wasm does not request") would
-// refuse the binary. Same #[used] function-pointer pin idiom.
-#[cfg(feature = "qemu")]
-mod qemu_keep_imports {
-    use super::*;
-    // (The DWMAC4 ring operations need no pin here: the INV-25
-    // self-check in `init_virtio` calls all four, expecting refusals.)
-    #[used]
-    static G: unsafe extern "C" fn(u32, u32) -> i32 = wari_drv_trace_u32;
 }
 
 // ── Tier-2 net driver registration (PR DI-4) ─────────────────────
@@ -4012,14 +3935,17 @@ pub fn driver_socket_create(proto: u32) -> i32 {
     }
 }
 
+/// `socket_close`: tear down a socket from `driver_socket_create`.
 pub fn driver_socket_close(handle: u32) -> i32 {
     nic_iface::socket_close(handle)
 }
 
+/// `socket_bind`: record the local port for a later listen.
 pub fn driver_socket_bind(handle: u32, ip_be: u32, port: u32) -> i32 {
     nic_iface::socket_bind(handle, ip_be, port)
 }
 
+/// `socket_listen`: start listening on the bound port.
 pub fn driver_socket_listen(handle: u32, backlog: u32) -> i32 {
     let _ = backlog; // smoltcp single-pending only — backlog ignored
     nic_iface::socket_listen(handle)

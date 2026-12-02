@@ -66,7 +66,7 @@ DEPLOY_FILES := $(KERNEL_BIN) kernel/ abi-shared/ wasi/ apps/ drivers/ \
         test run debug objdump clean \
         kernel-vf2 flash-sd deploy verify \
         test-unit test-integration test-security test-fuzz \
-        clippy clippy-kernel fmt check audit
+        clippy clippy-kernel clippy-drivers fmt check audit
 
 help:
 	@echo "Wari — make targets"
@@ -89,8 +89,9 @@ help:
 	@echo "  Quality gates:"
 	@echo "    clippy             cargo clippy on host crates, -D warnings"
 	@echo "    clippy-kernel      cargo clippy on the kernel (riscv64 target)"
+	@echo "    clippy-drivers     cargo clippy on the Tier-2 drivers (wasm32, every feature set)"
 	@echo "    fmt                cargo fmt --check"
-	@echo "    check              clippy + fmt + test-unit"
+	@echo "    check              clippy + clippy-drivers + fmt + test-unit"
 	@echo "    audit              cargo-audit on Cargo.lock"
 	@echo ""
 	@echo "  Deploy:"
@@ -261,7 +262,23 @@ clippy-kernel: sign-uart-driver sign-net-driver sign-apps
 fmt:
 	cargo fmt --all --check
 
-check: fmt clippy test-unit
+# Tier-2 drivers under their real wasm32 target, once per feature set
+# that a build profile ships (scripts/build.sh): qemu; vf2 gmac1 (release,
+# debug, bench); vf2 gmac1 net-diag (diag profiles); plain vf2. Each
+# combination compiles different code, so one run does not cover the
+# others (PM-108: a dead-code warning hid in the production set). The
+# drivers inherit the workspace lints, so this is where R1
+# (undocumented_unsafe_blocks) and R5 are enforced for Tier 2.
+DRIVER_TARGET := --target wasm32-unknown-unknown --release
+clippy-drivers:
+	cd drivers/net && cargo clippy $(DRIVER_TARGET) --no-default-features --features qemu -- -D warnings
+	cd drivers/net && cargo clippy $(DRIVER_TARGET) --no-default-features --features vf2 -- -D warnings
+	cd drivers/net && cargo clippy $(DRIVER_TARGET) --no-default-features --features "vf2 gmac1" -- -D warnings
+	cd drivers/net && cargo clippy $(DRIVER_TARGET) --no-default-features --features "vf2 gmac1 net-diag" -- -D warnings
+	cd drivers/uart && cargo clippy $(DRIVER_TARGET) -- -D warnings
+	cd drivers/uart && cargo clippy $(DRIVER_TARGET) --no-default-features --features vf2 -- -D warnings
+
+check: fmt clippy clippy-drivers test-unit
 	@echo ">>> check OK"
 
 audit:

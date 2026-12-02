@@ -754,11 +754,11 @@ pub const fn pad_name<const N: usize>(name: &[u8]) -> [u8; N] {
 macro_rules! wari_uart_driver {
     ($t:ty) => {
         // ─── exports ────────────────────────────────────────────
-        //
-        // Empty WASI-command entrypoint. The kernel calls _start
-        // explicitly post-instantiate (wasmi 0.32 does not auto-
-        // run exported _start the way wasmi 1.0's
-        // instantiate_and_start did).
+
+        /// Empty WASI-command entrypoint. The kernel calls `_start`
+        /// explicitly post-instantiate (wasmi 0.32 does not auto-
+        /// run exported `_start` the way wasmi 1.0's
+        /// `instantiate_and_start` did).
         #[no_mangle]
         pub extern "C" fn _start() {}
 
@@ -775,30 +775,30 @@ macro_rules! wari_uart_driver {
         }
 
         // ─── manifest ──────────────────────────────────────────
-        //
-        // manifest image, computed at compile time from the
-        // descriptors below. `#[link_section]` places it in a WASM
-        // custom section named `wari_driver_manifest`. `#[used]`
-        // keeps the linker from stripping it under LTO.
+
+        /// Driver manifest image, computed at compile time from the
+        /// descriptors below. `#[link_section]` places it in a WASM
+        /// custom section named `wari_driver_manifest`. `#[used]`
+        /// keeps the linker from stripping it under LTO.
         #[link_section = "wari_driver_manifest"]
         #[used]
         #[no_mangle]
         pub static WARI_DRIVER_MANIFEST: [u8; { $crate::manifest_size(2, 2) }] =
             $crate::build_manifest::<{ $crate::manifest_size(2, 2) }>(
-            $crate::DriverKind::Uart,
-            &[
-                (b"write", $crate::FuncSig::U32xU32I32),
-                (b"_start", $crate::FuncSig::UnitUnit),
-            ],
-            &[
-                // Names match the driver's #[link_name = "..."]
-                // attributes — those become the actual WASM
-                // import names. The `wari_` prefix is the Rust
-                // symbol, not the WASM-level name.
-                (b"wari", b"mmio_write8", $crate::FuncSig::U32xU32I32),
-                (b"wari", b"mmio_read8", $crate::FuncSig::U32U32),
-            ],
-        );
+                $crate::DriverKind::Uart,
+                &[
+                    (b"write", $crate::FuncSig::U32xU32I32),
+                    (b"_start", $crate::FuncSig::UnitUnit),
+                ],
+                &[
+                    // Names match the driver's #[link_name = "..."]
+                    // attributes — those become the actual WASM
+                    // import names. The `wari_` prefix is the Rust
+                    // symbol, not the WASM-level name.
+                    (b"wari", b"mmio_write8", $crate::FuncSig::U32xU32I32),
+                    (b"wari", b"mmio_read8", $crate::FuncSig::U32U32),
+                ],
+            );
     };
 }
 
@@ -933,6 +933,8 @@ macro_rules! wari_net_driver {
         }
 
         // ─── manifest ──────────────────────────────────────────
+        /// Driver manifest (kind, exports, imports) that the sign
+        /// tool and the kernel loader check against the wasm.
         #[link_section = "wari_driver_manifest"]
         #[used]
         #[no_mangle]

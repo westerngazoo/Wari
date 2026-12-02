@@ -107,14 +107,17 @@ fn thr_addr() -> u32 {
 /// the negative errno from a failing host call.
 fn put_byte(b: u8) -> i32 {
     loop {
-        // SAFETY: extern fn into wasmi host import — host validates
-        // the address falls in the UART MMIO window.
+        // SAFETY: INV-14. `host_mmio_read8`
+        // (kernel/src/runtime/host_fns.rs) checks the READ `Endpoint` cap at slot 0 and
+        // `validate::is_uart_mmio_addr` before the read, touches no
+        // driver memory and never re-enters this driver.
         let lsr = unsafe { wari_mmio_read8(lsr_addr()) } as u8;
         if lsr & UART_LSR_THRE != 0 {
             break;
         }
     }
-    // SAFETY: same as above.
+    // SAFETY: INV-14. `host_mmio_write8` applies the same checks
+    // before the write; no driver memory, no re-entry.
     unsafe { wari_mmio_write8(thr_addr(), b as u32) }
 }
 
