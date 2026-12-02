@@ -28,6 +28,15 @@ pub fn revoke(proc_id: u8, slot: u8) -> Result<(), KernelError> {
     wari_cap::revoke::revoke(cspaces(), object_pools(), proc_id, slot)
 }
 
+/// Delete the one cap at `(proc_id, slot)`, handing its children to
+/// its parent so an ancestor's revoke still reaches them (PM-88).
+/// Contract: `wari_cap::revoke::delete` (returns the deleted kind;
+/// `InvalidArgument`, changing nothing, on an empty or out-of-range
+/// slot).
+pub fn delete(proc_id: u8, slot: u8) -> Result<ObjectKind, KernelError> {
+    wari_cap::revoke::delete(cspaces(), object_pools(), proc_id, slot)
+}
+
 /// Decrement a kernel object's refcount, deallocating at zero.
 /// Contract: `wari_cap::revoke::dec_refcount`.
 pub fn dec_refcount(kind: ObjectKind, pool_index: u16) {

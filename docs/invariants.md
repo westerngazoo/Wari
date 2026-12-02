@@ -268,10 +268,24 @@ guarantee; the Phase 2+ SMP migration revisits this invariant.
 
 > Every CSpace slot has a 16-bit generation counter that
 > monotonically increases on each transition occupied → empty →
-> occupied. A child cap whose `parent` field references generation
-> `N` of a slot becomes orphaned when the slot is reused at
-> generation `N+1`; the next revocation walk detects the mismatch
-> and clears the orphan.
+> occupied. A child cap's `parent` field names its parent by slot
+> *and* generation, so a cap later minted into the same slot (at
+> generation `N+1`) is never mistaken for the parent of a child that
+> named generation `N`: its revoke does not sweep that child.
+>
+> Deleting a cap does **not** leave its children pointing at the
+> bumped slot: `wari_cap::revoke::delete` first hands them to the
+> deleted cap's own parent (`CapId::ROOT` if it was a root), so a
+> revoke of any ancestor still reaches every descendant (PM-88).
+> Before PM-88 this text claimed the revocation walk "detects the
+> mismatch and clears the orphan"; it never did — an orphan was
+> simply out of every ancestor's reach.
+
+**Prior art**: seL4's mapping database (MDB). `cteDelete` unlinks a
+node from the depth-ordered derivation list, so its children stay
+below the grandparent and `Revoke` on any ancestor still reaches
+them. Wari keeps a parent-pointer layout and gets the same guarantee
+by re-parenting on delete.
 
 **Consequence**: a cap's parent reference is valid only as long as
 the slot it points to retains the same generation. ABA attacks
@@ -284,6 +298,15 @@ refuses operations on a slot whose counter saturated at
 `u16::MAX`. Property-checked partially in PR 1
 (`cspace::tests::bump_generation_*`); fully proven in PR 3 once the
 mint syscall lands.
+Every single-cap removal goes through `wari_cap::revoke::delete`
+(`cap_delete` and the Socket-cap drop of `net_socket_close` and
+tenant teardown), which re-parents before it clears. Host tests in
+`wari_cap::revoke::tests`: `pm88_revoke_reaches_the_child_of_a_deleted_cap`
+(the defect), `delete_hands_children_to_the_grandparent`,
+`delete_keeps_a_deep_chain_reachable`,
+`deleting_a_root_makes_its_children_roots`, and the anti-ABA pair
+`orphaned_child_survives_cascade` /
+`a_reused_slot_does_not_inherit_the_old_children`.
 
 **When this breaks**: a single slot is re-occupied 65,535 times in
 one boot. PR 3's mint path returns `KernelError::OutOfHandles` when

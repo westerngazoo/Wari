@@ -464,6 +464,16 @@ pub mod markers {
     /// driver socket.
     pub const SOCKLEAK_REVOKE_LEAK: &str = "cap_revoke: LEAK";
 
+    /// `apps/sockleak` (PM-88): after deleting the middle cap of a
+    /// Socket → child → grandchild chain, a revoke of the Socket cap
+    /// still took the grandchild, so the socket came back.
+    pub const SOCKLEAK_ORPHAN_OK: &str =
+        "[sockleak] cap_delete of a middle cap: revoke still reached it";
+
+    /// `apps/sockleak` (PM-88): the grandchild survived the revoke and
+    /// kept the socket allocated.
+    pub const SOCKLEAK_ORPHAN_LEAK: &str = "cap_delete of a middle cap: ORPHAN";
+
     /// Tail of the kernel's line after a `cap_revoke` took the last
     /// cap of some sockets and the kernel closed them
     /// (`kernel/src/cap/syscall.rs`: `[cap] proc_id=<n> revoke left
