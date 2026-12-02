@@ -37,12 +37,6 @@ pub fn delete(proc_id: u8, slot: u8) -> Result<ObjectKind, KernelError> {
     wari_cap::revoke::delete(cspaces(), object_pools(), proc_id, slot)
 }
 
-/// Decrement a kernel object's refcount, deallocating at zero.
-/// Contract: `wari_cap::revoke::dec_refcount`.
-pub fn dec_refcount(kind: ObjectKind, pool_index: u16) {
-    wari_cap::revoke::dec_refcount(object_pools(), kind, pool_index);
-}
-
 /// Remove one capless Socket and return its driver handle.
 /// Contract: `wari_cap::revoke::take_capless_socket` (INV-26).
 pub fn take_capless_socket() -> Option<u32> {

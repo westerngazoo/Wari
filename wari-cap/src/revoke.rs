@@ -186,7 +186,9 @@ pub fn delete(
     proc_id: u8,
     slot: u8,
 ) -> Result<ObjectKind, KernelError> {
-    if (proc_id as usize) >= MAX_PROCS || (slot as usize) >= CSPACE_SLOTS {
+    // `slot: u8` always indexes a 256-slot CSpace (INV-18); only the
+    // process index needs a check.
+    if (proc_id as usize) >= MAX_PROCS {
         return Err(KernelError::InvalidArgument);
     }
     let victim = cs[proc_id as usize].slots[slot as usize];
@@ -389,10 +391,12 @@ fn discover(cs: &[CSpace; MAX_PROCS], set: &mut RevokeSet) {
                 }
                 // INV-17 anti-ABA: the parent slot's current
                 // generation must match the generation recorded in
-                // this cap's parent reference. Otherwise the cap is
-                // orphaned and is NOT a descendant of the current
-                // target; it will be cleaned up on its own future
-                // revoke walk.
+                // this cap's parent reference. Otherwise the reference
+                // names an earlier occupant of that slot and the cap
+                // is NOT a descendant of the current target. Since
+                // PM-88 `delete` re-parents before it bumps, so this
+                // is defence in depth: a well-formed tree holds no
+                // such stale reference.
                 if cs[p_proc as usize].generations[p_slot as usize] != p_gen {
                     continue;
                 }
@@ -699,19 +703,27 @@ mod tests {
         assert_eq!(pools.endpoints.get(ep_idx).unwrap().refcount, 1);
     }
 
-    /// Adversarial (anti-ABA, INV-17): after a delete, a new cap minted
-    /// into the same slot must not adopt anything — the old occupant's
-    /// children were handed up, and its revoke reaches only its own.
+    /// After a delete, a new cap minted into the same slot must not
+    /// adopt anything: the old occupant's children were handed up, so
+    /// the new occupant's revoke takes its own child and nothing else.
+    /// (The stale-reference case that only the generation comparison
+    /// can reject is `orphaned_child_survives_cascade`.)
     #[test]
     fn a_reused_slot_does_not_inherit_the_old_children() {
         let (mut cs, mut pools) = fresh();
         install_root_ep(&mut cs, &mut pools, 0, 1);
         install_child(&mut cs, &mut pools, (0, 1), (0, 2));
-        install_child(&mut cs, &mut pools, (0, 2), (0, 3));
+        install_child(&mut cs, &mut pools, (0, 2), (0, 3)); // old occupant's child
 
         delete(&mut cs, &mut pools, 0, 2).unwrap();
         install_root_ep(&mut cs, &mut pools, 0, 2); // unrelated new occupant
+        install_child(&mut cs, &mut pools, (0, 2), (0, 4)); // new occupant's child
         revoke(&mut cs, &mut pools, 0, 2).unwrap();
+
+        assert!(
+            cs[0].slots[4].is_empty(),
+            "the new occupant's own child is swept"
+        );
 
         assert!(
             !cs[0].slots[3].is_empty(),
@@ -721,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_refuses_empty_and_out_of_range_slots_without_changes() {
+    fn delete_refuses_empty_slots_and_out_of_range_procs_without_changes() {
         let (mut cs, mut pools) = fresh();
         install_root_ep(&mut cs, &mut pools, 0, 1);
         let before = cs[0].generations[2];

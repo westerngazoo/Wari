@@ -82,6 +82,10 @@ fn socket_is_closed_when_its_last_cap_goes_and_not_before() {
     // PM-88: deleting the middle cap of a chain does not put the
     // grandchild out of the revoke's reach.
     assert!(
+        !text.contains(markers::SOCKLEAK_ORPHAN_SETUP),
+        "the PM-88 case could not build its cap chain, so it tested nothing:\n{text}",
+    );
+    assert!(
         !text.contains(markers::SOCKLEAK_ORPHAN_LEAK),
         "a cap survived the revoke of its ancestor after its parent was deleted:\n{text}",
     );

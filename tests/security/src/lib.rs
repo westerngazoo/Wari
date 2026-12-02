@@ -474,6 +474,10 @@ pub mod markers {
     /// kept the socket allocated.
     pub const SOCKLEAK_ORPHAN_LEAK: &str = "cap_delete of a middle cap: ORPHAN";
 
+    /// `apps/sockleak` (PM-88): the Socket → child → grandchild chain
+    /// could not be built, so the case proved nothing.
+    pub const SOCKLEAK_ORPHAN_SETUP: &str = "cap_delete of a middle cap: SETUP FAILED";
+
     /// Tail of the kernel's line after a `cap_revoke` took the last
     /// cap of some sockets and the kernel closed them
     /// (`kernel/src/cap/syscall.rs`: `[cap] proc_id=<n> revoke left

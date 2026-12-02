@@ -128,6 +128,8 @@ const REVOKE_LEAK: &[u8] = b"[sockleak] cap_revoke: LEAK, sockets not returned\r
 const ORPHAN_OK: &[u8] = b"[sockleak] cap_delete of a middle cap: revoke still reached it\r\n";
 const ORPHAN_LEAK: &[u8] =
     b"[sockleak] cap_delete of a middle cap: ORPHAN, the revoke missed a cap\r\n";
+const ORPHAN_SETUP: &[u8] =
+    b"[sockleak] cap_delete of a middle cap: SETUP FAILED, chain not built\r\n";
 const HOLDING: &[u8] = b"[sockleak] holding every free socket, dying without closing\r\n";
 const REVOKING: &[u8] = b"[sockleak] holding every free socket, revoking the Net cap\r\n";
 
@@ -229,12 +231,17 @@ pub extern "C" fn _start() -> ! {
     // SAFETY (whole block): extern host fns; each validates its own
     // arguments.
     if unsafe { wasi::net_socket_create(PROTO_TCP, FIRST_SOCKET_SLOT) } == 0 {
-        let _ = unsafe { wasi::cap_mint(FIRST_SOCKET_SLOT, COPY_SLOT, RIGHTS_READ_WRITE, 0) };
-        let _ = unsafe { wasi::cap_mint(COPY_SLOT, GRANDCHILD_SLOT, RIGHTS_READ_WRITE, 0) };
-        let _ = unsafe { wasi::cap_delete(COPY_SLOT) };
+        let child = unsafe { wasi::cap_mint(FIRST_SOCKET_SLOT, COPY_SLOT, RIGHTS_READ_WRITE, 0) };
+        let grandchild =
+            unsafe { wasi::cap_mint(COPY_SLOT, GRANDCHILD_SLOT, RIGHTS_READ_WRITE, 0) };
+        let deleted = unsafe { wasi::cap_delete(COPY_SLOT) };
         let _ = unsafe { wasi::cap_revoke(FIRST_SOCKET_SLOT) };
         let back = grab_all();
-        print(if back == total {
+        // A verdict only counts if the chain was really built: a failed
+        // mint would make the case pass without testing anything.
+        print(if child != 0 || grandchild != 0 || deleted != 0 {
+            ORPHAN_SETUP
+        } else if back == total {
             ORPHAN_OK
         } else {
             ORPHAN_LEAK

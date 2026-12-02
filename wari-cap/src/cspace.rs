@@ -167,9 +167,9 @@ impl CSpace {
     ///
     /// Saturates at `u16::MAX`. If a single slot has been re-occupied
     /// 65 535 times in one boot, callers that depend on generation
-    /// freshness must treat the saturated value as "may be aliased"
-    /// and refuse the operation. Phase 1b's mint path returns
-    /// `KernelError::OutOfHandles` when this happens.
+    /// freshness must treat the saturated value as "may be aliased".
+    /// No mint path refuses a saturated slot today (INV-17, "When this
+    /// breaks").
     pub fn bump_generation(&mut self, slot: u8) -> u16 {
         let s = slot as usize;
         if s < CSPACE_SLOTS {
