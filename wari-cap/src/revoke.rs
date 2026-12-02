@@ -32,6 +32,20 @@
 //! cap, bump the slot generation, then decrement that object's
 //! refcount — deallocating it when the count reaches zero.
 //!
+//! ## Deleting one cap without breaking the tree (PM-88)
+//!
+//! The tree is a parent-pointer tree: a cap names its parent by
+//! `(proc, slot, generation)` and nothing names the children. Deleting
+//! a cap bumps its slot's generation (INV-17), so a child that still
+//! named it would match no live cap and no revoke walk would reach it
+//! again — two calls (`cap_mint`, then `cap_delete` of the parent)
+//! would put a cap out of its ancestors' reach. [`delete`] therefore
+//! re-parents the deleted cap's children onto the deleted cap's own
+//! parent first. This is the guarantee seL4's mapping database gives
+//! (`cteDelete` unlinks a node from the depth-ordered MDB list, so its
+//! children stay below the grandparent and `Revoke` on any ancestor
+//! still reaches them), kept on Wari's parent-pointer layout.
+//!
 //! ## Complexity
 //!
 //! Discovery: worst case `MAX_PROCS × CSPACE_SLOTS = 4 096` passes,
@@ -50,7 +64,7 @@ use wari_error::KernelError;
 
 use crate::cspace::{CSpace, CSPACE_SLOTS, MAX_PROCS};
 use crate::objects::ObjectPools;
-use crate::types::{Cap, ObjectKind};
+use crate::types::{Cap, CapId, ObjectKind};
 
 // ─────────────────────────────────────────────────────────────────
 // RevokeSet — fixed-size bitmap of (proc_id, slot) pairs
@@ -130,6 +144,72 @@ pub fn revoke(
     clear(cs, pools, &set);
 
     Ok(())
+}
+
+/// Delete the single cap at `(proc_id, slot)` — no cascade — and hand
+/// its children to its parent, so a revoke of any ancestor still
+/// reaches them (PM-88; see the module docs).
+///
+/// # Contract
+///
+/// - **Precondition**: none beyond the types; bounds are checked here
+///   (INV-18).
+/// - **Postcondition on success**:
+///   - Every cap whose parent was this cap (at this slot's current
+///     generation) now names this cap's parent instead — `CapId::ROOT`
+///     if this cap was a root, in which case the children become roots.
+///   - The slot is empty and its generation bumped (INV-17).
+///   - The object's refcount is decremented, freeing it at zero
+///     (Sockets excepted, INV-26 — see [`dec_refcount`]).
+///   - Returns the deleted cap's kind, so the caller can run the
+///     INV-26 socket drain when it was a Socket.
+/// - **Errors**: `KernelError::InvalidArgument` if the slot is out of
+///   range or empty; nothing is changed.
+/// - **Panics**: never.
+///
+/// Cost: one pass over every slot of every CSpace (4 096 caps).
+///
+/// # Example
+///
+/// ```
+/// use wari_cap::cspace::{CSpace, MAX_PROCS};
+/// use wari_cap::objects::ObjectPools;
+/// use wari_cap::revoke::delete;
+/// let mut cs = [const { CSpace::new() }; MAX_PROCS];
+/// let mut pools = ObjectPools::new();
+/// // Deleting an empty slot is refused and changes nothing.
+/// assert!(delete(&mut cs, &mut pools, 0, 1).is_err());
+/// ```
+pub fn delete(
+    cs: &mut [CSpace; MAX_PROCS],
+    pools: &mut ObjectPools,
+    proc_id: u8,
+    slot: u8,
+) -> Result<ObjectKind, KernelError> {
+    if (proc_id as usize) >= MAX_PROCS || (slot as usize) >= CSPACE_SLOTS {
+        return Err(KernelError::InvalidArgument);
+    }
+    let victim = cs[proc_id as usize].slots[slot as usize];
+    if victim.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let me = CapId::new(
+        proc_id,
+        slot,
+        cs[proc_id as usize].generations[slot as usize],
+    );
+    for space in cs.iter_mut() {
+        for cap in space.slots.iter_mut() {
+            if !cap.is_empty() && cap.parent == me {
+                cap.parent = victim.parent;
+            }
+        }
+    }
+    let space = &mut cs[proc_id as usize];
+    space.slots[slot as usize] = Cap::empty();
+    space.generations[slot as usize] = space.generations[slot as usize].saturating_add(1);
+    dec_refcount(pools, victim.kind, victim.pool_index);
+    Ok(victim.kind)
 }
 
 /// Decrement a kernel object's refcount, deallocating if zero. Used
@@ -543,6 +623,117 @@ mod tests {
         assert!(!cs[1].slots[3].is_empty());
         assert!(pools.endpoints.is_allocated(ep_idx));
         assert_eq!(pools.endpoints.get(ep_idx).unwrap().refcount, 1);
+    }
+
+    /// PM-88: delete a cap in the middle of a chain, then revoke the
+    /// root. The grandchild must go with it. Before the fix it survived
+    /// as an orphan (its parent reference named the bumped slot).
+    #[test]
+    fn pm88_revoke_reaches_the_child_of_a_deleted_cap() {
+        let (mut cs, mut pools) = fresh();
+        let ep_idx = install_root_ep(&mut cs, &mut pools, 0, 1); // Net-like root
+        install_child(&mut cs, &mut pools, (0, 1), (0, 2)); // Socket-like child
+        install_child(&mut cs, &mut pools, (0, 2), (0, 3)); // grandchild H
+
+        assert_eq!(delete(&mut cs, &mut pools, 0, 2), Ok(ObjectKind::Endpoint));
+
+        revoke(&mut cs, &mut pools, 0, 1).unwrap();
+
+        assert!(cs[0].slots[1].is_empty(), "root revoked");
+        assert!(
+            cs[0].slots[3].is_empty(),
+            "the grandchild survived the revoke of its ancestor (PM-88)"
+        );
+        assert!(
+            !pools.endpoints.is_allocated(ep_idx),
+            "object still referenced"
+        );
+    }
+
+    #[test]
+    fn delete_hands_children_to_the_grandparent() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (0, 2));
+        install_child(&mut cs, &mut pools, (0, 2), (0, 3));
+        install_child(&mut cs, &mut pools, (0, 2), (2, 7)); // in another CSpace
+        let root_id = CapId::new(0, 1, cs[0].generations[1]);
+
+        delete(&mut cs, &mut pools, 0, 2).unwrap();
+
+        assert!(cs[0].slots[2].is_empty());
+        assert_eq!(cs[0].slots[3].parent, root_id);
+        assert_eq!(cs[2].slots[7].parent, root_id);
+    }
+
+    /// Several levels: deleting two middle caps in turn still leaves the
+    /// leaf under the root, and the root's revoke clears everything.
+    #[test]
+    fn delete_keeps_a_deep_chain_reachable() {
+        let (mut cs, mut pools) = fresh();
+        let ep_idx = install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (0, 2));
+        install_child(&mut cs, &mut pools, (0, 2), (0, 3));
+        install_child(&mut cs, &mut pools, (0, 3), (0, 4));
+
+        delete(&mut cs, &mut pools, 0, 3).unwrap();
+        delete(&mut cs, &mut pools, 0, 2).unwrap();
+        revoke(&mut cs, &mut pools, 0, 1).unwrap();
+
+        assert!((1..=4).all(|s| cs[0].slots[s].is_empty()));
+        assert!(!pools.endpoints.is_allocated(ep_idx));
+    }
+
+    /// Deleting a root makes its children roots: nothing above them is
+    /// left to revoke, and they keep the object alive.
+    #[test]
+    fn deleting_a_root_makes_its_children_roots() {
+        let (mut cs, mut pools) = fresh();
+        let ep_idx = install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (0, 2));
+
+        delete(&mut cs, &mut pools, 0, 1).unwrap();
+
+        assert_eq!(cs[0].slots[2].parent, CapId::ROOT);
+        assert!(pools.endpoints.is_allocated(ep_idx));
+        assert_eq!(pools.endpoints.get(ep_idx).unwrap().refcount, 1);
+    }
+
+    /// Adversarial (anti-ABA, INV-17): after a delete, a new cap minted
+    /// into the same slot must not adopt anything — the old occupant's
+    /// children were handed up, and its revoke reaches only its own.
+    #[test]
+    fn a_reused_slot_does_not_inherit_the_old_children() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (0, 2));
+        install_child(&mut cs, &mut pools, (0, 2), (0, 3));
+
+        delete(&mut cs, &mut pools, 0, 2).unwrap();
+        install_root_ep(&mut cs, &mut pools, 0, 2); // unrelated new occupant
+        revoke(&mut cs, &mut pools, 0, 2).unwrap();
+
+        assert!(
+            !cs[0].slots[3].is_empty(),
+            "old child is not the new cap's descendant"
+        );
+        assert!(!cs[0].slots[1].is_empty(), "root untouched");
+    }
+
+    #[test]
+    fn delete_refuses_empty_and_out_of_range_slots_without_changes() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        let before = cs[0].generations[2];
+        assert_eq!(
+            delete(&mut cs, &mut pools, 0, 2),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(cs[0].generations[2], before, "refused delete bumps nothing");
+        assert_eq!(
+            delete(&mut cs, &mut pools, MAX_PROCS as u8, 0),
+            Err(KernelError::InvalidArgument)
+        );
     }
 
     #[test]

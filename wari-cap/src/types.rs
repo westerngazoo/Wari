@@ -117,9 +117,11 @@ pub enum ObjectKind {
 ///
 /// The 16-bit generation counter protects against ABA when a slot is
 /// freed and re-occupied (INV-17): a child cap whose `parent` field
-/// references generation `N` of slot `S` becomes orphaned when the
-/// slot is reused at generation `N+1`. The kernel's revocation walk
-/// detects this mismatch and clears the orphaned child.
+/// references generation `N` of slot `S` does not match a new
+/// occupant at generation `N+1`, so the new occupant's revoke never
+/// sweeps it. Deleting a cap hands its children to its own parent
+/// first (`revoke::delete`, PM-88), so a well-formed tree has no such
+/// stale references.
 ///
 /// `CapId::ROOT` (= `u32::MAX`) marks original kernel-issued caps
 /// that have no parent (e.g., the caps minted at boot from the
