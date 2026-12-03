@@ -326,8 +326,11 @@ fn insert_links_each_cap_under_its_parent() {
 
 /// Revoke empties exactly the subtree of its target — every other cap
 /// keeps its slot and its place — and leaves no link behind.
+///
+/// Unwind bound: revoke's walk takes up to 2·n − 1 = 7 iterations on
+/// n = 4 caps, and Kani needs one more than the iterations it unrolls.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(9)]
 fn revoke_empties_exactly_the_subtree() {
     let mut cs = [const { CSpace::new() }; MAX_PROCS];
     let mut pools = ObjectPools::new();

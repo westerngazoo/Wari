@@ -47,7 +47,7 @@
 
 use wari_error::KernelError;
 
-use crate::cspace::{CSpace, MAX_PROCS};
+use crate::cspace::{CSpace, CSPACE_SLOTS, MAX_PROCS};
 use crate::objects::ObjectPools;
 use crate::tree::{self, SlotRef};
 use crate::types::{Cap, ObjectKind};
@@ -139,7 +139,9 @@ pub fn insert(
 ///     returned to its pool — except Sockets, which are left capless
 ///     for [`take_capless_socket`] (INV-26).
 /// - **Errors**: `KernelError::InvalidArgument` if the initial slot
-///   is empty or out of range; nothing is changed.
+///   is empty or out of range; nothing is changed. Also if the links
+///   were corrupted (a cycle, a child with no parent — INV-33 rules
+///   both out): the walk stops, leaving the target in place.
 /// - **Panics**: never.
 ///
 /// Cost: O(size of the subtree), with no stack: the walk descends
@@ -156,18 +158,22 @@ pub fn revoke(
     }
     let target = SlotRef::new(proc_id, slot);
     let mut cur = target;
-    loop {
+    // A well-formed walk takes at most 2·n − 1 steps for n caps. The
+    // bound only matters if the tree were corrupted into a cycle: then
+    // the walk stops instead of hanging the hart with interrupts masked.
+    let mut reached_target_as_leaf = false;
+    for _ in 0..MAX_WALK_STEPS {
         let first = tree::link(cs, cur).first_child;
         if !first.is_nil() {
             cur = first;
             continue;
         }
         if cur == target {
+            reached_target_as_leaf = true;
             break;
         }
         // `cur` is a leaf strictly below `target`, so it has a parent;
-        // `None` would mean a corrupted tree, and stopping there is
-        // the only move that cannot loop.
+        // `None` would mean a corrupted tree: stop rather than guess.
         let Some(up) = tree::parent_of(cs, cur) else {
             break;
         };
@@ -175,8 +181,63 @@ pub fn revoke(
         remove(cs, pools, cur);
         cur = up;
     }
+    if !reached_target_as_leaf {
+        // Only a corrupted tree gets here. Keep the target (and what is
+        // left below it) linked rather than strand its children.
+        return Err(KernelError::InvalidArgument);
+    }
     tree::detach(cs, target);
     remove(cs, pools, target);
+    Ok(())
+}
+
+/// Upper bound on `revoke`'s walk: two steps per cap that can exist.
+const MAX_WALK_STEPS: usize = 2 * MAX_PROCS * CSPACE_SLOTS;
+
+/// Clear the whole CSpace of `proc_id` for a new occupant of that proc
+/// id, **only if** none of its caps is linked to another CSpace — no
+/// parent outside it and no child outside it. Then no link anywhere
+/// names one of its slots, and replacing it cannot leave a dangling
+/// link (INV-33).
+///
+/// # Contract
+///
+/// - **Postcondition on success**: the CSpace equals `CSpace::new()`
+///   (every slot empty, every generation 0, no links). Object refcounts
+///   are not touched — the same as the plain reset this replaces;
+///   tenant teardown is separate work.
+/// - **Errors**: `InvalidArgument`, changing nothing, if `proc_id` is
+///   out of range or any of its caps has a parent or a child in another
+///   CSpace.
+/// - **Panics**: never.
+///
+/// Cost: O(256 + children of its caps).
+///
+/// ```
+/// use wari_cap::cspace::{CSpace, MAX_PROCS};
+/// use wari_cap::revoke::reset_isolated;
+/// let mut cs = [const { CSpace::new() }; MAX_PROCS];
+/// assert!(reset_isolated(&mut cs, 3).is_ok());
+/// assert!(reset_isolated(&mut cs, MAX_PROCS as u8).is_err());
+/// ```
+pub fn reset_isolated(cs: &mut [CSpace; MAX_PROCS], proc_id: u8) -> Result<(), KernelError> {
+    if (proc_id as usize) >= MAX_PROCS {
+        return Err(KernelError::InvalidArgument);
+    }
+    for slot in 0..CSPACE_SLOTS {
+        let me = SlotRef::new(proc_id, slot as u8);
+        if tree::parent_of(cs, me).is_some_and(|p| p.proc_id() != proc_id) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut c = tree::link(cs, me).first_child;
+        while !c.is_nil() {
+            if c.proc_id() != proc_id {
+                return Err(KernelError::InvalidArgument);
+            }
+            c = tree::link(cs, c).next;
+        }
+    }
+    cs[proc_id as usize] = CSpace::new();
     Ok(())
 }
 
@@ -790,6 +851,42 @@ mod tests {
             revoke(&mut cs, &mut pools, MAX_PROCS as u8, 0),
             Err(KernelError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn reset_isolated_clears_a_self_contained_cspace() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 2, 1);
+        install_child(&mut cs, &mut pools, (2, 1), (2, 5));
+        delete(&mut cs, &mut pools, 2, 5).unwrap(); // generation 1 at (2,5)
+        assert_eq!(reset_isolated(&mut cs, 2), Ok(()));
+        assert!((0..=255u8).all(|s| cs[2].get(s).is_empty() && cs[2].generation(s) == 0));
+        well_formed(&cs);
+    }
+
+    /// A CSpace linked to another one is refused, either way round:
+    /// replacing it would leave the other CSpace's links naming its
+    /// slots, and a later revoke would walk into the new occupant.
+    #[test]
+    fn reset_isolated_refuses_a_cspace_linked_to_another() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (2, 5)); // parent outside 2
+        install_root_ep(&mut cs, &mut pools, 3, 1);
+        install_child(&mut cs, &mut pools, (3, 1), (4, 7)); // child outside 3
+        assert_eq!(
+            reset_isolated(&mut cs, 2),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            reset_isolated(&mut cs, 3),
+            Err(KernelError::InvalidArgument)
+        );
+        assert!(
+            !cs[2].get(5).is_empty() && !cs[3].get(1).is_empty(),
+            "nothing changed"
+        );
+        well_formed(&cs);
     }
 
     // ---- refcount primitives ----

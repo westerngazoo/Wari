@@ -1056,10 +1056,12 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
     };
     if insert(proc_id, slot_for_cap, cap).is_err() {
         // Unreachable: step 1 checked the slot empty and the Net cap
-        // live, and nothing ran in between (INV-1). Undo cleanly
+        // live, and in between only the Tier-2 driver ran, whose host
+        // fns act on its own proc id (INV-1, INV-14). Undo cleanly
         // anyway rather than leak the socket.
         let _ = object_pools().sockets.dealloc(socket_pool_idx);
-        // SAFETY: same as create above.
+        // SAFETY: INV-1 (single hart) + INV-8 (tier2_net installed
+        // once at boot, read-only after): same as the create above.
         let _ = unsafe { crate::runtime::tier2_net::socket_close(smoltcp_handle) };
         return E_NOMEM;
     }

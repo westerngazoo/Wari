@@ -171,7 +171,12 @@ The links landed in three steps, each one reviewable on its own.
 - The scan moves to `wari_cap::oracle`, compiled only for tests.
 - `CSpace` fields become private to the crate, so the compiler now enforces INV-33's "written only by `wari-cap`".
 
-The packing caps `MAX_PROCS` at 255, enforced at compile time. That is why acceptance 4 measures at 64 and 255 rather than 256.
+
+Where step 1 departs from the text above:
+- **Three links, not four.** The parent stays in `Cap::parent`, where it already was, with its generation.
+- **Acceptance 4 measures at 64 and 255, not 256.** The 16-bit packing caps `MAX_PROCS` at 255, enforced at compile time.
+- **Some kernel call sites change.** The syscall signatures are unchanged, but the kernel now installs caps through `insert` and `insert_root`, so the boot helpers return `Result`.
+- **The proc-id reset is guarded.** It goes through `wari_cap::revoke::reset_isolated`, which refuses to reset a CSpace that is linked to another one.
 
 **Step 2: the semantics.** `cap_copy` makes a child of its source, tenant Net caps come from a kernel-held authority, and tenant teardown becomes a revoke.
 

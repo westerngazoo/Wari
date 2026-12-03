@@ -430,8 +430,10 @@ pub fn install_tier1_grants(proc_id: u8, granted: GrantSpec) -> Result<(), Kerne
     // proc_ids today, so this is forward-safety; it makes the leak
     // structurally impossible rather than relying on nobody reusing a
     // slot. `check_cap` is generation-blind, so clearing at grant
-    // time is the durable fix.
-    cs[proc_id as usize] = super::cspace::CSpace::new();
+    // time is the durable fix. The reset goes through `wari-cap`,
+    // which refuses it if a cap here is linked to another CSpace
+    // (INV-33: replacing it would leave those links dangling).
+    wari_cap::revoke::reset_isolated(cs, proc_id)?;
     let tier1_caps = caps_for(Tier::One, ModuleId::Dynamic(0));
     install_tier1_caps(cs, proc_id, &tier1_caps, uart_ipc_ep, kernel_exit_ep)?;
 

@@ -202,6 +202,22 @@ mod tests {
     const PROCS: [u8; 4] = [0, 1, 2, (MAX_PROCS - 1) as u8];
     const SLOTS: [u8; 8] = [0, 1, 2, 3, 4, 5, 254, 255];
 
+    /// A random slot of the set that is occupied (`want_occupied`) or
+    /// empty, or `None` if there is none.
+    fn pick_where(rng: &mut Rng, w: &World, want_occupied: bool) -> Option<(u8, u8)> {
+        let mut found = [(0u8, 0u8); PROCS.len() * SLOTS.len()];
+        let mut n = 0;
+        for &p in &PROCS {
+            for &s in &SLOTS {
+                if w.cs[p as usize].get(s).is_empty() != want_occupied {
+                    found[n] = (p, s);
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then(|| found[rng.below(n as u64) as usize])
+    }
+
     fn pick(rng: &mut Rng) -> (u8, u8) {
         (
             PROCS[rng.below(PROCS.len() as u64) as usize],
@@ -254,13 +270,55 @@ mod tests {
         }
     }
 
+    /// How often the sequences hit the shapes worth testing, so the
+    /// test cannot pass by only exercising trivial trees.
+    #[derive(Default)]
+    struct Seen {
+        deep_revokes: u32,
+        cross_cspace_deletes: u32,
+        root_deletes_with_children: u32,
+        refused_inserts: u32,
+    }
+
+    fn occupied_count(w: &World) -> usize {
+        PROCS
+            .iter()
+            .map(|&p| {
+                SLOTS
+                    .iter()
+                    .filter(|&&s| !w.cs[p as usize].get(s).is_empty())
+                    .count()
+            })
+            .sum()
+    }
+
+    /// The caps whose parent is `(p, s)`, and whether any is in another CSpace.
+    fn children_of(w: &World, p: u8, s: u8) -> (usize, bool) {
+        let id = CapId::new(p, s, w.cs[p as usize].generation(s));
+        let mut n = 0;
+        let mut cross = false;
+        for &cp in &PROCS {
+            for &cs in &SLOTS {
+                if w.cs[cp as usize].get(cs).parent == id && !w.cs[cp as usize].get(cs).is_empty() {
+                    n += 1;
+                    cross |= cp != p;
+                }
+            }
+        }
+        (n, cross)
+    }
+
     /// One random step, applied identically to both worlds.
-    fn step(rng: &mut Rng, linked: &mut World, oracle: &mut World) {
-        let (p, s) = pick(rng);
-        let occupied = !linked.cs[p as usize].slots[s as usize].is_empty();
-        match rng.below(100) {
+    fn step(rng: &mut Rng, linked: &mut World, oracle: &mut World, seen: &mut Seen) {
+        // Roll the operation first, then pick a slot it applies to, so
+        // few steps are wasted and the trees grow deep.
+        let roll = rng.below(100);
+        let Some((p, s)) = pick_where(rng, linked, roll >= 15) else {
+            return;
+        };
+        match roll {
             // A new root over a new endpoint.
-            0..=19 if !occupied => {
+            0..=14 => {
                 let (Ok(a), Ok(b)) = (
                     linked.pools.endpoints.alloc(Endpoint::new()),
                     oracle.pools.endpoints.alloc(Endpoint::new()),
@@ -283,11 +341,8 @@ mod tests {
             }
             // Mint (child) or copy (sibling, as `cap_copy` is today)
             // from (p, s) into a random empty target.
-            20..=64 if occupied => {
+            15..=64 => {
                 let (tp, ts) = pick(rng);
-                if !linked.cs[tp as usize].slots[ts as usize].is_empty() {
-                    return;
-                }
                 let src = linked.cs[p as usize].slots[s as usize];
                 let cap = if rng.below(4) == 0 {
                     src
@@ -295,20 +350,32 @@ mod tests {
                     let id = CapId::new(p, s, linked.cs[p as usize].generations[s as usize]);
                     Cap::derive(&src, id, CAP_RIGHT_READ, 0).unwrap()
                 };
+                if !linked.cs[tp as usize].slots[ts as usize].is_empty() {
+                    // The oracle refuses an occupied target too, by not
+                    // placing anything: the linked side must refuse.
+                    assert!(revoke::insert(&mut linked.cs, tp, ts, cap).is_err());
+                    seen.refused_inserts += 1;
+                    return;
+                }
                 revoke::insert(&mut linked.cs, tp, ts, cap).unwrap();
                 insert(&mut oracle.cs, tp, ts, cap);
                 inc_refcount(&mut linked.pools, cap.kind, cap.pool_index);
                 inc_refcount(&mut oracle.pools, cap.kind, cap.pool_index);
             }
-            65..=84 if occupied => {
+            65..=79 => {
+                let (n, cross) = children_of(linked, p, s);
+                seen.cross_cspace_deletes += u32::from(cross);
+                let is_root = linked.cs[p as usize].get(s).parent.is_root();
+                seen.root_deletes_with_children += u32::from(is_root && n > 0);
                 revoke::delete(&mut linked.cs, &mut linked.pools, p, s).unwrap();
                 delete(&mut oracle.cs, &mut oracle.pools, p, s);
             }
-            85..=99 if occupied => {
+            _ => {
+                let before = occupied_count(linked);
                 revoke::revoke(&mut linked.cs, &mut linked.pools, p, s).unwrap();
                 revoke(&mut oracle.cs, &mut oracle.pools, p, s);
+                seen.deep_revokes += u32::from(before - occupied_count(linked) >= 3);
             }
-            _ => {}
         }
     }
 
@@ -321,11 +388,12 @@ mod tests {
         // Full structural check after every step for the first
         // sequences, then once per sequence (it is O(all slots)).
         const CHECK_EVERY_STEP: u64 = 300;
+        let mut seen = Seen::default();
         for seed in 1..=SEQUENCES {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let (mut linked, mut oracle) = (World::new(), World::new());
             for i in 0..STEPS {
-                step(&mut rng, &mut linked, &mut oracle);
+                step(&mut rng, &mut linked, &mut oracle, &mut seen);
                 same(&linked, &oracle, seed, i);
                 if seed <= CHECK_EVERY_STEP {
                     if let Err(e) = tree::check(&linked.cs) {
@@ -337,5 +405,33 @@ mod tests {
                 panic!("seed {seed} end: {e}");
             }
         }
+        // Each interesting shape must occur often, not just once.
+        eprintln!(
+            "deep revokes {}, cross-CSpace deletes {}, root deletes with children {}, refused inserts {}",
+            seen.deep_revokes,
+            seen.cross_cspace_deletes,
+            seen.root_deletes_with_children,
+            seen.refused_inserts
+        );
+        assert!(
+            seen.deep_revokes > 1_000,
+            "deep revokes: {}",
+            seen.deep_revokes
+        );
+        assert!(
+            seen.cross_cspace_deletes > 1_000,
+            "cross: {}",
+            seen.cross_cspace_deletes
+        );
+        assert!(
+            seen.root_deletes_with_children > 1_000,
+            "root: {}",
+            seen.root_deletes_with_children
+        );
+        assert!(
+            seen.refused_inserts > 1_000,
+            "refused: {}",
+            seen.refused_inserts
+        );
     }
 }

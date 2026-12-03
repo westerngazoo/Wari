@@ -799,8 +799,16 @@ exactness is an invariant rather than a cache.
   every kernel install goes through `insert` / `insert_root` (mint,
   copy, `net_socket_create`, the boot root caps). The compiler enforces
   this, which is stronger than a proof harness over call sites.
+  - **The one gap is replacing a whole `CSpace` value.** `CSpace::new()`
+    is public, because the kernel's static needs it. The kernel's only
+    reset, of a reused proc id in `install_tier1_grants`, goes through
+    `wari_cap::revoke::reset_isolated`. That function refuses the reset
+    if any of the CSpace's caps has a parent or a child in another
+    CSpace. Reviewers must reject any new whole-value assignment.
 - **Kani** (`wari-cap/src/proofs.rs`), on every tree of up to four caps
-  spread over different CSpaces:
+  spread over different CSpaces. The harnesses are written but **have
+  not been run yet** (the Kani toolchain is not installed on the build
+  host); until they run, they are not evidence:
   - `insert_links_each_cap_under_its_parent`;
   - `revoke_empties_exactly_the_subtree`;
   - `delete_hands_the_children_to_the_grandparent`.
@@ -809,19 +817,21 @@ exactness is an invariant rather than a cache.
   through the links and through the former scan, which is kept as the
   oracle. It requires identical slots, generations and refcounts after
   every step, and `tree::check` (all five structural properties) holds.
-- **Unit tests** in `wari_cap::revoke::tests`, including
-  `revoke_clears_a_chain_through_every_slot` (4 096-deep, no stack
-  growth).
+  It also asserts that the interesting shapes occur thousands of times:
+  revokes clearing three or more caps, deletes with children in another
+  CSpace, deletes of a root with children, and refused inserts.
+- **Unit tests** in `wari_cap::revoke::tests`, including:
+  - `revoke_clears_a_chain_through_every_slot`: 4 096 deep, with no
+    stack growth;
+  - `reset_isolated_refuses_a_cspace_linked_to_another`.
 
 **When this breaks**:
-- Something replaces a whole `CSpace` value: the kernel resets a reused
-  proc id with `CSpace::new()` in `install_tier1_grants`. That is sound
-  only while no cap in that CSpace has a parent or a child in another
-  CSpace. It is true today, because every derivation stays inside one
-  CSpace. It stops being true when a tenant's Net cap becomes a child of
-  a kernel-held authority (ADR-006), and that change must replace the
-  reset with a revoke-based teardown (tracked with the process-exit
-  teardown).
+- Code outside `wari-cap` assigns a whole `CSpace` value instead of
+  calling `reset_isolated`.
+- Today every derivation stays inside one CSpace, so `reset_isolated`
+  never refuses. Once a tenant's Net cap becomes a child of a kernel-held
+  authority (ADR-006), it will refuse, and from then on a reused proc id
+  needs a revoke-based teardown (tracked with the process-exit teardown).
 - `MAX_PROCS` reaches 256. `SlotRef` packs `(proc, slot)` into 16 bits
   with `u16::MAX` as NIL, so `(255, 255)` would alias NIL. A
   compile-time assertion in `wari_cap::tree` fails first.
