@@ -268,26 +268,59 @@ guarantee; the Phase 2+ SMP migration revisits this invariant.
 
 > Every CSpace slot has a 16-bit generation counter that
 > monotonically increases on each transition occupied → empty →
-> occupied. A child cap whose `parent` field references generation
-> `N` of a slot becomes orphaned when the slot is reused at
-> generation `N+1`; the next revocation walk detects the mismatch
-> and clears the orphan.
+> occupied. A child cap's `parent` field names its parent by slot
+> *and* generation, so a cap later minted into the same slot (at
+> generation `N+1`) is never mistaken for the parent of a child that
+> named generation `N`: its revoke does not sweep that child.
+>
+> Deleting a cap does **not** leave its children pointing at the
+> bumped slot: `wari_cap::revoke::delete` first hands them to the
+> deleted cap's own parent (`CapId::ROOT` if it was a root), so a
+> revoke of any ancestor still reaches every descendant (PM-88).
+> Before PM-88 this text claimed the revocation walk "detects the
+> mismatch and clears the orphan"; it never did — an orphan was
+> simply out of every ancestor's reach.
+
+**Prior art**: seL4's mapping database (MDB). `cteDelete` unlinks a
+node from the depth-ordered derivation list, so its children stay
+below the grandparent and `Revoke` on any ancestor still reaches
+them. Wari keeps a parent-pointer layout and gets the same guarantee
+by re-parenting on delete.
 
 **Consequence**: a cap's parent reference is valid only as long as
 the slot it points to retains the same generation. ABA attacks
 (slot freed, refilled with an unrelated cap, child claims to be
 derived from the new occupant) are structurally impossible.
 
-**Enforcement**: `kernel/src/cap/cspace.rs::CSpace::bump_generation`
-uses `saturating_add` so the counter never wraps; PR 3's mint path
-refuses operations on a slot whose counter saturated at
-`u16::MAX`. Property-checked partially in PR 1
-(`cspace::tests::bump_generation_*`); fully proven in PR 3 once the
-mint syscall lands.
+**Enforcement**: every slot that empties bumps its generation with
+`saturating_add` — `wari_cap::revoke::delete` (single cap: `cap_delete`,
+and the Socket-cap drop of `net_socket_close` and tenant teardown) and
+`wari_cap::revoke::clear` (the revoke cascade). `delete` re-parents the
+children before it bumps. The generation check itself is in
+`wari_cap::revoke::discover`. Host tests in `wari_cap::revoke::tests`:
+`pm88_revoke_reaches_the_child_of_a_deleted_cap` (the defect),
+`delete_hands_children_to_the_grandparent`,
+`delete_keeps_a_deep_chain_reachable`,
+`deleting_a_root_makes_its_children_roots`,
+`a_reused_slot_does_not_inherit_the_old_children` (the new occupant's
+revoke takes its own child and nothing else), and
+`orphaned_child_survives_cascade` (a stale parent reference that only
+the generation comparison can reject).
 
 **When this breaks**: a single slot is re-occupied 65,535 times in
-one boot. PR 3's mint path returns `KernelError::OutOfHandles` when
-this happens.
+one boot. The counter then saturates and **nothing refuses** the next
+mint — there is no `OutOfHandles` check on saturation (an earlier
+version of this entry said there was). With PM-88's re-parenting the
+derivation tree no longer depends on generations, so a saturated
+counter cannot attach a stale child to a new occupant. What can alias
+is a cached handle that records a generation, such as the registered
+ring handles (`kernel/src/cap/ring_drain.rs`): after saturation an
+old handle matches the new cap in the same slot. That is not an
+escalation — the operation re-checks the cap in the slot — but it is
+a weaker guarantee than this invariant states, and a refusal on
+saturation is open work. Also open: re-using a proc id rebuilds its
+CSpace with `CSpace::new()`, which resets every generation to 0
+(`kernel/src/cap/boot.rs`; tracked with the process-exit teardown).
 
 ### INV-18 · CSpace Slot Index Bounds *(Phase 1b)*
 

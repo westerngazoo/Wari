@@ -43,7 +43,7 @@ use wasmi::Caller;
 
 use super::cspace::{CSPACE_SLOTS, MAX_PROCS};
 use super::reg::RegEntry;
-use super::revoke::{dec_refcount, inc_refcount, revoke, take_capless_socket};
+use super::revoke::{delete, inc_refcount, revoke, take_capless_socket};
 use super::storage::{cspaces, object_pools, reg_tables};
 use super::types::{
     Cap, CapId, ObjectKind, CAP_RIGHTS_PHASE_1B_MASK, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
@@ -417,10 +417,10 @@ fn close_capless_sockets(caller: u8) -> u32 {
 ///
 /// Remove the cap at `slot` without cascading. The kernel object's
 /// refcount is decremented; the object is freed if the count hits
-/// zero (a Socket's driver socket is closed first, INV-26). Descendants of the deleted cap are NOT affected — they
-/// become orphaned via INV-17 (their parent slot's generation will
-/// no longer match) and get cleaned up on the next revoke walk that
-/// touches them, or when their containing process exits.
+/// zero (a Socket's driver socket is closed first, INV-26). Descendants
+/// of the deleted cap are not deleted: they are handed to its parent,
+/// so a revoke of any ancestor still reaches them (PM-88, the same
+/// guarantee seL4's mapping database gives on `cteDelete`).
 pub fn cap_delete_impl(proc_id: u8, slot: u32) -> i32 {
     if (proc_id as usize) >= MAX_PROCS {
         return E_INVAL;
@@ -430,19 +430,12 @@ pub fn cap_delete_impl(proc_id: u8, slot: u32) -> i32 {
     }
     let slot = slot as u8;
 
-    let (kind, pool_index) = {
-        let cs = cspaces();
-        let slot_ref = &mut cs[proc_id as usize].slots[slot as usize];
-        if slot_ref.is_empty() {
-            return E_INVAL;
-        }
-        let info = (slot_ref.kind, slot_ref.pool_index);
-        *slot_ref = Cap::empty();
-        let g = &mut cs[proc_id as usize].generations[slot as usize];
-        *g = g.saturating_add(1);
-        info
+    // Children are handed to this cap's parent, so a revoke of any
+    // ancestor still reaches them (PM-88).
+    let kind = match delete(proc_id, slot) {
+        Ok(kind) => kind,
+        Err(_) => return E_INVAL,
     };
-    dec_refcount(kind, pool_index);
     if matches!(kind, ObjectKind::Socket) {
         // Deleting the last cap of a socket closes it (INV-26).
         close_capless_sockets(proc_id);
@@ -1118,7 +1111,8 @@ pub fn net_socket_close_impl(proc_id: u8, slot: u32) -> i32 {
     0
 }
 
-/// Clear the Socket cap at `(proc_id, slot)`, bump the slot
+/// Delete the Socket cap at `(proc_id, slot)` the way `cap_delete`
+/// does: hand its children to its parent, clear the slot, bump the
 /// generation and drop the cap's reference on its Socket object.
 /// Returns `false`, changing nothing, if the slot holds no Socket
 /// cap. Does not touch the driver: the caller drains with
@@ -1126,19 +1120,16 @@ pub fn net_socket_close_impl(proc_id: u8, slot: u32) -> i32 {
 ///
 /// Precondition: `proc_id < MAX_PROCS`.
 fn drop_socket_cap(proc_id: u8, slot: u8) -> bool {
-    let sock_cap = {
-        let cs = cspaces();
-        let cap = cs[proc_id as usize].slots[slot as usize];
-        if !matches!(cap.kind, ObjectKind::Socket) {
-            return false;
-        }
-        cs[proc_id as usize].slots[slot as usize] = Cap::empty();
-        cs[proc_id as usize].generations[slot as usize] =
-            cs[proc_id as usize].generations[slot as usize].wrapping_add(1);
-        cap
-    };
-    dec_refcount(sock_cap.kind, sock_cap.pool_index);
-    true
+    if !matches!(
+        cspaces()[proc_id as usize].slots[slot as usize].kind,
+        ObjectKind::Socket
+    ) {
+        return false;
+    }
+    // Same single-cap delete as `cap_delete`: children are handed to
+    // the Socket cap's parent (PM-88), and the generation saturates
+    // (INV-17).
+    delete(proc_id, slot).is_ok()
 }
 
 /// Close every Socket cap `proc_id` still holds. Tenant teardown: the

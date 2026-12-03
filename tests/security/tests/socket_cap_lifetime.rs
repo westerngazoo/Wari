@@ -79,6 +79,22 @@ fn socket_is_closed_when_its_last_cap_goes_and_not_before() {
         "expected the cap_revoke case to pass in both probes, got {revoke_ok}:\n{text}",
     );
 
+    // PM-88: deleting the middle cap of a chain does not put the
+    // grandchild out of the revoke's reach.
+    assert!(
+        !text.contains(markers::SOCKLEAK_ORPHAN_SETUP),
+        "the PM-88 case could not build its cap chain, so it tested nothing:\n{text}",
+    );
+    assert!(
+        !text.contains(markers::SOCKLEAK_ORPHAN_LEAK),
+        "a cap survived the revoke of its ancestor after its parent was deleted:\n{text}",
+    );
+    let orphan_ok = text.matches(markers::SOCKLEAK_ORPHAN_OK).count();
+    assert_eq!(
+        orphan_ok, 2,
+        "expected the PM-88 case to pass in both probes, got {orphan_ok}:\n{text}",
+    );
+
     // cap_revoke of the Net cap: the kernel closed the sockets the
     // cascade orphaned.
     assert!(

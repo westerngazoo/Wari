@@ -117,13 +117,16 @@ pub enum ObjectKind {
 ///
 /// The 16-bit generation counter protects against ABA when a slot is
 /// freed and re-occupied (INV-17): a child cap whose `parent` field
-/// references generation `N` of slot `S` becomes orphaned when the
-/// slot is reused at generation `N+1`. The kernel's revocation walk
-/// detects this mismatch and clears the orphaned child.
+/// references generation `N` of slot `S` does not match a new
+/// occupant at generation `N+1`, so the new occupant's revoke never
+/// sweeps it. Deleting a cap hands its children to its own parent
+/// first (`revoke::delete`, PM-88), so a well-formed tree has no such
+/// stale references.
 ///
-/// `CapId::ROOT` (= `u32::MAX`) marks original kernel-issued caps
-/// that have no parent (e.g., the caps minted at boot from the
-/// static manifest).
+/// `CapId::ROOT` (= `u32::MAX`) marks caps with no parent: the ones
+/// the kernel installs at boot or for a new process, and — since PM-88
+/// — the children of a root that was deleted, which `revoke::delete`
+/// promotes to roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapId(pub u32);
 
@@ -209,8 +212,8 @@ pub const CAP_RIGHTS_PHASE_1B_MASK: u8 =
 pub struct Cap {
     /// Endpoint badge (caller-id). Zero for non-Endpoint kinds.
     pub badge: u32,
-    /// Parent cap reference. `CapId::ROOT` for original kernel
-    /// mints (boot-time, from the static manifest).
+    /// Parent cap reference. `CapId::ROOT` for caps with no parent
+    /// (kernel-installed, or promoted when their root was deleted).
     pub parent: CapId,
     /// Generation counter copied from the holder slot at mint time.
     /// Used to detect orphaned children when a parent slot has been

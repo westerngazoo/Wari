@@ -657,7 +657,10 @@ covers Phase 1b; the Phase 2+ SMP migration revisits this invariant.
 > When a CSpace slot is freed (by `delete` or by being a revocation
 > target) and then refilled, its generation counter is incremented.
 > A cap stored elsewhere referencing the old generation via `parent`
-> will be considered orphaned and cleaned up at the next revoke walk.
+> is not treated as a descendant of the slot's new occupant. Since
+> PM-88, deleting a cap first hands its children to its own parent, so
+> no such stale reference arises from `delete`; see INV-17 in
+> `docs/invariants.md` for the current wording.
 
 **Consequence**: a child cap whose parent slot has been re-occupied
 with an unrelated cap does not "inherit" from the new occupant.
@@ -810,9 +813,10 @@ adversarial test" rule:
   slot index >256. Expect: `E_INVAL`, kernel survives.
 - `tier1_amplify_rights.rs` — Tier-1 mints with rights superset of
   parent. Expect: `E_PERM`, parent unchanged.
-- `tier1_orphan_parent.rs` — Tier-1 deletes a slot, then tries to
-  use a previously-minted child. Expect: at next revoke walk, child
-  is cleaned up (via generation mismatch).
+- `tier1_orphan_parent.rs` — Tier-1 deletes the middle cap of a
+  chain, then revokes the top. Expect: the grandchild goes with the
+  revoke (PM-88; covered today by `apps/sockleak` case 3b and
+  `socket_cap_lifetime.rs`).
 - `tier1_revoke_others.rs` — Tier-1 calls `SYS_CAP_REVOKE` on a slot
   in another process's CSpace. Expect: `E_INVAL` (slot out of own
   CSpace; the syscall takes a u8 in own space, not a CapId).

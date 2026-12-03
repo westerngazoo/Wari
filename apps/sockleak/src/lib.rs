@@ -16,6 +16,10 @@
 //! 3. **`cap_mint`** a child of a Socket cap, then **`cap_revoke`**
 //!    the Socket cap: parent and child go in one cascade and the
 //!    socket must come back.
+//!    **3b. PM-88**: Socket cap → minted child → minted grandchild;
+//!    **`cap_delete`** the child, then **`cap_revoke`** the Socket
+//!    cap. Deleting the middle cap must not put the grandchild out of
+//!    the revoke's reach, so the socket must come back.
 //! 4. End of life, by proc id:
 //!    - the first instance **traps** holding every free socket;
 //!    - the second **`cap_revoke`s its Net cap** (which takes the
@@ -94,6 +98,9 @@ const MAX_GRAB: u32 = 8;
 /// `FIRST_SOCKET_SLOT..FIRST_SOCKET_SLOT + MAX_GRAB`.
 const COPY_SLOT: u32 = 32;
 
+/// Slot for the grandchild in the PM-88 case (3b). Outside the grab
+/// range and distinct from `COPY_SLOT`.
+const GRANDCHILD_SLOT: u32 = 33;
 /// READ | WRITE, as `wari_cap::types` numbers cap rights — what a
 /// Socket cap carries.
 const RIGHTS_READ_WRITE: u32 = 0b11;
@@ -118,6 +125,11 @@ const COPY_OK: &[u8] = b"[sockleak] cap_copy: the copy keeps its socket\r\n";
 const COPY_ALIAS: &[u8] = b"[sockleak] cap_copy: ALIAS, a held socket was handed out again\r\n";
 const REVOKE_OK: &[u8] = b"[sockleak] cap_revoke: sockets came back\r\n";
 const REVOKE_LEAK: &[u8] = b"[sockleak] cap_revoke: LEAK, sockets not returned\r\n";
+const ORPHAN_OK: &[u8] = b"[sockleak] cap_delete of a middle cap: revoke still reached it\r\n";
+const ORPHAN_LEAK: &[u8] =
+    b"[sockleak] cap_delete of a middle cap: ORPHAN, the revoke missed a cap\r\n";
+const ORPHAN_SETUP: &[u8] =
+    b"[sockleak] cap_delete of a middle cap: SETUP FAILED, chain not built\r\n";
 const HOLDING: &[u8] = b"[sockleak] holding every free socket, dying without closing\r\n";
 const REVOKING: &[u8] = b"[sockleak] holding every free socket, revoking the Net cap\r\n";
 
@@ -212,6 +224,33 @@ pub extern "C" fn _start() -> ! {
         close_grabbed(back);
     }
 
+    // 3b. PM-88: Socket -> child -> grandchild; delete the child, then
+    //     revoke the Socket cap. The grandchild must go in the
+    //     cascade; if it survives it pins the socket and one fewer
+    //     comes back.
+    // SAFETY (whole block): extern host fns; each validates its own
+    // arguments.
+    if unsafe { wasi::net_socket_create(PROTO_TCP, FIRST_SOCKET_SLOT) } == 0 {
+        let child = unsafe { wasi::cap_mint(FIRST_SOCKET_SLOT, COPY_SLOT, RIGHTS_READ_WRITE, 0) };
+        let grandchild =
+            unsafe { wasi::cap_mint(COPY_SLOT, GRANDCHILD_SLOT, RIGHTS_READ_WRITE, 0) };
+        let deleted = unsafe { wasi::cap_delete(COPY_SLOT) };
+        let _ = unsafe { wasi::cap_revoke(FIRST_SOCKET_SLOT) };
+        let back = grab_all();
+        // A verdict only counts if the chain was really built: a failed
+        // mint would make the case pass without testing anything.
+        print(if child != 0 || grandchild != 0 || deleted != 0 {
+            ORPHAN_SETUP
+        } else if back == total {
+            ORPHAN_OK
+        } else {
+            ORPHAN_LEAK
+        });
+        close_grabbed(back);
+        // Whatever the verdict, release the grandchild so the cases
+        // below start from the same supply.
+        let _ = unsafe { wasi::net_socket_close(GRANDCHILD_SLOT) };
+    }
     // 4. End of life with every free socket still open.
     if grab_all() == 0 {
         print(NONE_LEFT);
