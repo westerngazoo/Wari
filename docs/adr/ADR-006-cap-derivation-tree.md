@@ -161,6 +161,22 @@ get theirs the same way.
 - Kernel call sites (`kernel/src/cap/syscall.rs`, `cap/revoke.rs`) keep
   their signatures; the change is inside `wari-cap`.
 
+## Implementation notes
+
+The links landed in three steps, each one reviewable on its own.
+
+**Step 1: the links.** What it adds:
+- `wari_cap::tree` holds one `Link { first_child, next, prev }` per slot. Each link is a 16-bit `(proc, slot)`, so a CSpace grows by 1.5 KiB, or 24 KiB across 16 procs.
+- `wari_cap::revoke::insert` is new. `delete` and `revoke` are rewritten over the links.
+- The scan moves to `wari_cap::oracle`, compiled only for tests.
+- `CSpace` fields become private to the crate, so the compiler now enforces INV-33's "written only by `wari-cap`".
+
+The packing caps `MAX_PROCS` at 255, enforced at compile time. That is why acceptance 4 measures at 64 and 255 rather than 256.
+
+**Step 2: the semantics.** `cap_copy` makes a child of its source, tenant Net caps come from a kernel-held authority, and tenant teardown becomes a revoke.
+
+**Step 3: the measurement.** The VF2 bench.
+
 ## Acceptance
 
 1. Kani harnesses for the tree invariants listed under option A.

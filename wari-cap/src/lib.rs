@@ -23,9 +23,14 @@
 //! - [`objects`] — the kernel object kinds (`Endpoint`,
 //!   `Notification`, `Frame`, `Untyped`, `Net`, `Socket`) and the
 //!   `ObjectPools` aggregate.
-//! - [`revoke`] — the revocation cascade and refcount primitives,
-//!   parameterized over the CSpace array + pools so the walk is
-//!   host-testable (the kernel binding passes its statics).
+//! - `tree` (private) — the derivation tree's explicit first-child /
+//!   sibling links and their O(1) splices (ADR-006).
+//! - [`revoke`] — `insert`, `delete`, `revoke` over the linked tree,
+//!   and the refcount primitives, parameterized over the CSpace array
+//!   and pools so they are host-testable (the kernel binding passes
+//!   its statics).
+//! - `oracle` (`#[cfg(test)]`) — the former scan-based tree, kept as
+//!   the oracle of the property test.
 //! - `proofs` (`#[cfg(kani)]`) — the Kani harnesses for INV-10 /
 //!   INV-15 / INV-16 / INV-17, now runnable against a plain lib
 //!   crate instead of the kernel bin.
@@ -39,11 +44,14 @@
 pub mod cspace;
 pub mod grants;
 pub mod objects;
+#[cfg(test)]
+mod oracle;
 pub mod pool;
 #[cfg(kani)]
 pub mod proofs;
 pub mod revoke;
 pub mod static_caps;
+mod tree;
 pub mod types;
 
 pub use cspace::{CSpace, CSPACE_SLOTS, MAX_PROCS};

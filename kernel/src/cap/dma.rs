@@ -101,7 +101,7 @@ pub(super) fn has_net_right(proc_id: u8, right: u8) -> bool {
     }
     let cap = {
         let cs = cspaces();
-        cs[proc_id as usize].slots[0]
+        cs[proc_id as usize].get(0)
     };
     !cap.is_empty() && matches!(cap.kind, ObjectKind::Net) && cap.rights & right != 0
 }

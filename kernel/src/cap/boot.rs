@@ -51,8 +51,8 @@
 use crate::error::KernelError;
 
 use super::cspace::CSpace;
-use super::objects::Endpoint;
 use super::grants::GrantSpec;
+use super::objects::Endpoint;
 use super::static_caps::{caps_for, ModuleId, Tier};
 use super::storage::{cspaces, object_pools};
 use super::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ, CAP_RIGHT_WRITE};
@@ -194,7 +194,7 @@ pub fn init_root_caps() -> Result<(), KernelError> {
             ObjectKind::Endpoint,
             uart_ipc_ep,
             CAP_RIGHT_READ,
-        );
+        )?;
     }
 
     // 3. Tier-1 hello (instance A, proc_id=2): send cap on
@@ -206,7 +206,7 @@ pub fn init_root_caps() -> Result<(), KernelError> {
         &tier1_caps,
         uart_ipc_ep,
         kernel_exit_ep,
-    );
+    )?;
 
     // 4. Tier-1 hello (instance B, proc_id=3): identical caps as
     //    instance A but in a separate CSpace. The two instances run
@@ -218,13 +218,13 @@ pub fn init_root_caps() -> Result<(), KernelError> {
         &tier1_caps,
         uart_ipc_ep,
         kernel_exit_ep,
-    );
+    )?;
 
     // 4b. Socket-leak probes A and B (`apps/sockleak`): the same
     //     stdout + exit caps. `caps_for` maps both module ids to the
     //     default Tier-1 set (host-tested in wari-cap).
     for pid in [PROC_ID_TIER1_SOCKLEAK_A, PROC_ID_TIER1_SOCKLEAK_B] {
-        install_tier1_caps(cs, pid, &tier1_caps, uart_ipc_ep, kernel_exit_ep);
+        install_tier1_caps(cs, pid, &tier1_caps, uart_ipc_ep, kernel_exit_ep)?;
     }
 
     // 5. Bump refcounts on the endpoints, allocate the Net pool
@@ -262,17 +262,16 @@ pub fn init_root_caps() -> Result<(), KernelError> {
         let _ = pools; // drop pools borrow before re-acquiring cspaces
         let cs = cspaces();
         let net_cs = &mut cs[PROC_ID_TIER2_NET as usize];
-        net_cs.slots[SLOT_PRIMARY as usize] = Cap {
-            badge: 0,
-            parent: CapId::ROOT,
-            generation: 0,
-            pool_index: net_pool_idx,
-            kind: ObjectKind::Net,
-            rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-        };
+        install_root_cap(
+            net_cs,
+            SLOT_PRIMARY,
+            ObjectKind::Net,
+            net_pool_idx,
+            CAP_RIGHT_READ | CAP_RIGHT_WRITE,
+        )?;
         // PR Net-6b: install Net cap into every baked Tier-1 CSpace.
         for pid in BAKED_TIER1_PROCS {
-            install_tier1_net_cap(cs, pid, net_pool_idx);
+            install_tier1_net_cap(cs, pid, net_pool_idx)?;
         }
     }
 
@@ -288,14 +287,13 @@ pub fn init_root_caps() -> Result<(), KernelError> {
         let _ = pools;
         let cs = cspaces();
         for pid in [PROC_ID_TIER1_HELLO, PROC_ID_TIER1_HELLO_B] {
-            cs[pid as usize].slots[SLOT_IPC as usize] = Cap {
-                badge: 0,
-                parent: CapId::ROOT,
-                generation: 0,
-                pool_index: demo_ep_idx,
-                kind: ObjectKind::Endpoint,
-                rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-            };
+            install_root_cap(
+                &mut cs[pid as usize],
+                SLOT_IPC,
+                ObjectKind::Endpoint,
+                demo_ep_idx,
+                CAP_RIGHT_READ | CAP_RIGHT_WRITE,
+            )?;
         }
     }
     let pools = object_pools();
@@ -318,14 +316,13 @@ pub fn init_root_caps() -> Result<(), KernelError> {
     // SLOT_NIC_NOTIF (= 1) is the second cap in the driver's CSpace.
     // The driver calls wari::notification_wait(1) to block on
     // packet-arrival IRQs.
-    net_cs.slots[1] = Cap {
-        badge: 0,
-        parent: CapId::ROOT,
-        generation: 0,
-        pool_index: nic_notif_idx,
-        kind: ObjectKind::Notification,
-        rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-    };
+    install_root_cap(
+        net_cs,
+        1,
+        ObjectKind::Notification,
+        nic_notif_idx,
+        CAP_RIGHT_READ | CAP_RIGHT_WRITE,
+    )?;
     let _ = cs;
 
     // Bind the IRQ source. QEMU virt routes VirtIO MMIO devices to
@@ -436,7 +433,7 @@ pub fn install_tier1_grants(proc_id: u8, granted: GrantSpec) -> Result<(), Kerne
     // time is the durable fix.
     cs[proc_id as usize] = super::cspace::CSpace::new();
     let tier1_caps = caps_for(Tier::One, ModuleId::Dynamic(0));
-    install_tier1_caps(cs, proc_id, &tier1_caps, uart_ipc_ep, kernel_exit_ep);
+    install_tier1_caps(cs, proc_id, &tier1_caps, uart_ipc_ep, kernel_exit_ep)?;
 
     if granted.contains(GrantSpec::EVENTLOG) {
         // EventLog is a singleton facility (one kernel ring), so the
@@ -448,7 +445,7 @@ pub fn install_tier1_grants(proc_id: u8, granted: GrantSpec) -> Result<(), Kerne
             ObjectKind::EventLog,
             0,
             CAP_RIGHT_READ,
-        );
+        )?;
     }
     // GrantSpec::NET is never in any current ceiling, so it is never
     // present in `granted` — a dynamic Net-install path lands with the
@@ -462,7 +459,7 @@ fn install_tier1_caps(
     tier1_caps: &super::Caps,
     uart_ipc_ep: u16,
     kernel_exit_ep: u16,
-) {
+) -> Result<(), KernelError> {
     let tier1_cs = &mut cs[proc_id as usize];
     if tier1_caps.stdout {
         install_root_cap(
@@ -471,7 +468,7 @@ fn install_tier1_caps(
             ObjectKind::Endpoint,
             uart_ipc_ep,
             CAP_RIGHT_WRITE,
-        );
+        )?;
     }
     if tier1_caps.exit {
         install_root_cap(
@@ -480,8 +477,9 @@ fn install_tier1_caps(
             ObjectKind::Endpoint,
             kernel_exit_ep,
             CAP_RIGHT_WRITE,
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Install the Tier-1 Net cap (PR Net-6b). Derived from the
@@ -494,15 +492,14 @@ pub(super) fn install_tier1_net_cap(
     cs: &mut [super::cspace::CSpace],
     proc_id: u8,
     net_pool_idx: u16,
-) {
-    cs[proc_id as usize].slots[SLOT_NET as usize] = Cap {
-        badge: 0,
-        parent: CapId::ROOT,
-        generation: 0,
-        pool_index: net_pool_idx,
-        kind: ObjectKind::Net,
-        rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-    };
+) -> Result<(), KernelError> {
+    install_root_cap(
+        &mut cs[proc_id as usize],
+        SLOT_NET,
+        ObjectKind::Net,
+        net_pool_idx,
+        CAP_RIGHT_READ | CAP_RIGHT_WRITE,
+    )
 }
 
 /// Install a root cap (no parent — `parent = CapId::ROOT`) into a
@@ -510,17 +507,26 @@ pub(super) fn install_tier1_net_cap(
 ///
 /// Phase-1b root caps:
 ///   - have `parent = CapId::ROOT` (no derivation chain above them);
-///   - have `generation = 0` (the slot has not yet been re-occupied);
+///   - carry the slot's current generation (`CSpace::insert_root`);
 ///   - have `badge = 0` (Phase-1b does not badge the boot-time caps;
 ///     PR 3 mints badged children when Tier-1 sends on the
 ///     endpoint).
-fn install_root_cap(cs: &mut CSpace, slot: u8, kind: ObjectKind, pool_index: u16, rights: u8) {
-    cs.slots[slot as usize] = Cap {
-        badge: 0,
-        parent: CapId::ROOT,
-        generation: 0,
-        pool_index,
-        kind,
-        rights,
-    };
+fn install_root_cap(
+    cs: &mut CSpace,
+    slot: u8,
+    kind: ObjectKind,
+    pool_index: u16,
+    rights: u8,
+) -> Result<(), KernelError> {
+    cs.insert_root(
+        slot,
+        Cap {
+            badge: 0,
+            parent: CapId::ROOT,
+            generation: 0,
+            pool_index,
+            kind,
+            rights,
+        },
+    )
 }
