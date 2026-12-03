@@ -194,6 +194,25 @@ fn cap_size_is_16_bytes() {
     assert!(core::mem::size_of::<Cap>() == 16);
 }
 
+/// **INV-15** (badges): a child of a badged parent carries the
+/// parent's badge whatever badge was requested; a kind that does not
+/// carry badges never gets one.
+#[kani::proof]
+fn derive_never_rebadges() {
+    let mut parent = arbitrary_non_empty_parent();
+    parent.badge = kani::any();
+    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let rights: u8 = kani::any();
+    let badge: u32 = kani::any();
+    if let Ok(child) = Cap::derive(&parent, parent_id, rights, badge) {
+        if parent.badge != 0 {
+            assert!(child.badge == parent.badge);
+        } else if !matches!(parent.kind, ObjectKind::Endpoint | ObjectKind::Net) {
+            assert!(child.badge == 0);
+        }
+    }
+}
+
 /// `CapId` must be exactly 4 bytes (it wraps a `u32`).
 #[kani::proof]
 fn capid_size_is_4_bytes() {

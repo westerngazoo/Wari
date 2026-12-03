@@ -210,7 +210,10 @@ pub const CAP_RIGHTS_PHASE_1B_MASK: u8 =
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cap {
-    /// Endpoint badge (caller-id). Zero for non-Endpoint kinds.
+    /// Badge: an identity the kernel stamps on a grant — a caller id on
+    /// an Endpoint, the tenant's proc id on a Net cap. Zero for every
+    /// other kind. Once non-zero it is inherited, never changed
+    /// ([`Cap::derive`]).
     pub badge: u32,
     /// Parent cap reference. `CapId::ROOT` for caps with no parent
     /// (kernel-installed, or promoted when their root was deleted).
@@ -262,6 +265,12 @@ impl Cap {
     /// - **INV-16** (Derivation Chain Integrity): the child inherits
     ///   `kind` and `pool_index` from the parent verbatim. The mint
     ///   never retargets the underlying kernel object.
+    /// - **INV-15** (badges cannot be forged): only Endpoint and Net
+    ///   caps carry a badge. A child of a **badged** parent inherits
+    ///   the parent's badge and `badge` is ignored; only an unbadged
+    ///   parent can be badged. So a tenant holding a cap badged with
+    ///   its identity cannot derive one that claims another identity —
+    ///   seL4's rule: "a badged capability cannot be re-badged".
     ///
     /// # Errors
     ///
@@ -293,7 +302,9 @@ impl Cap {
             return Err(KernelError::PermissionDenied);
         }
         Ok(Cap {
-            badge: if matches!(parent.kind, ObjectKind::Endpoint) {
+            badge: if parent.badge != 0 {
+                parent.badge
+            } else if matches!(parent.kind, ObjectKind::Endpoint | ObjectKind::Net) {
                 badge
             } else {
                 0
@@ -482,6 +493,28 @@ mod tests {
         let parent_id = CapId::new(0, 1, 1);
         let child = Cap::derive(&parent, parent_id, CAP_RIGHT_WRITE, 0xCAFEBABE).unwrap();
         assert_eq!(child.badge, 0xCAFEBABE);
+    }
+
+    #[test]
+    fn derive_net_carries_badge() {
+        let parent = parent_with(ObjectKind::Net, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+        let child = Cap::derive(&parent, CapId::new(0, 2, 0), CAP_RIGHT_READ, 7).unwrap();
+        assert_eq!(child.badge, 7);
+    }
+
+    /// A badged cap cannot be re-badged: a tenant holding a Net cap
+    /// badged with its proc id cannot mint one claiming another id,
+    /// and an unbadged request keeps the identity too.
+    #[test]
+    fn derive_of_a_badged_parent_keeps_its_badge() {
+        for kind in [ObjectKind::Net, ObjectKind::Endpoint] {
+            let mut parent = parent_with(kind, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
+            parent.badge = 5;
+            let forged = Cap::derive(&parent, CapId::new(5, 2, 0), CAP_RIGHT_READ, 9).unwrap();
+            assert_eq!(forged.badge, 5);
+            let plain = Cap::derive(&parent, CapId::new(5, 2, 0), CAP_RIGHT_READ, 0).unwrap();
+            assert_eq!(plain.badge, 5);
+        }
     }
 
     #[test]

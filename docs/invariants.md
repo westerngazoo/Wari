@@ -231,6 +231,20 @@ bytes to a syscall cannot smuggle a synthetic cap; the kernel only
 ever reads cap data from its own static memory, indexed by syscall
 arguments that are themselves bounds-checked.
 
+**Badges** (ADR-006 step 2). A badge is the identity the kernel stamps
+on a grant: the tenant's proc id on its Net cap. Only Endpoint and Net
+caps carry one. `Cap::derive` gives a child of a **badged** parent the
+parent's badge and ignores the requested one, so a tenant cannot mint
+a cap that claims another tenant's identity. This is seL4's rule that
+a badged capability cannot be re-badged. Host tests:
+`derive_of_a_badged_parent_keeps_its_badge` and
+`derive_net_carries_badge`. Kani: `derive_never_rebadges`.
+
+Not covered yet: the badge an IPC receiver sees is the one the *sender
+wrote into its message* (`kernel/src/ipc.rs`, `decode_msg`), not the
+one on the sender's cap. It is forgeable until the send path stamps the
+cap's badge, which is open work.
+
 **Enforcement**: Rust privacy + an internal-use convention that
 never adds a public all-fields constructor. Property-checked by
 `cap::proofs::derive_rejects_reserved_rights_bits` (PR 1) and the
@@ -828,10 +842,13 @@ exactness is an invariant rather than a cache.
 **When this breaks**:
 - Code outside `wari-cap` assigns a whole `CSpace` value instead of
   calling `reset_isolated`.
-- Today every derivation stays inside one CSpace, so `reset_isolated`
-  never refuses. Once a tenant's Net cap becomes a child of a kernel-held
-  authority (ADR-006), it will refuse, and from then on a reused proc id
-  needs a revoke-based teardown (tracked with the process-exit teardown).
+- Since ADR-006 step 2, every module cap is a child of a kernel
+  authority in proc 0. So `reset_isolated` refuses any CSpace that has
+  ever held a grant, and a reused proc id needs a revoke-based teardown
+  first (tracked with the process-exit teardown). Today no proc id is
+  reused: `modreg` allocates only ids whose process-table entry is
+  empty, and nothing empties one. A reused id would make the spawn fail
+  safely with `InvalidArgument`; it would not inherit caps.
 - `MAX_PROCS` reaches 256. `SlotRef` packs `(proc, slot)` into 16 bits
   with `u16::MAX` as NIL, so `(255, 255)` would alias NIL. A
   compile-time assertion in `wari_cap::tree` fails first.

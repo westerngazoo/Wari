@@ -464,6 +464,18 @@ pub mod markers {
     /// driver socket.
     pub const SOCKLEAK_REVOKE_LEAK: &str = "cap_revoke: LEAK";
 
+    /// `apps/sockleak` (ADR-006): `cap_copy` then `cap_revoke` of the
+    /// original took the copy too, so the socket came back.
+    pub const SOCKLEAK_COPY_REVOKED_OK: &str = "[sockleak] cap_copy then revoke: the copy went too";
+
+    /// `apps/sockleak` (ADR-006): the copy survived the revoke of its
+    /// source — the revocation bypass `cap_copy`-as-child closes.
+    pub const SOCKLEAK_COPY_SURVIVED: &str = "cap_copy then revoke: SURVIVED";
+
+    /// `apps/sockleak` (ADR-006): the copy could not be made, so the
+    /// case proved nothing.
+    pub const SOCKLEAK_COPY_SETUP: &str = "cap_copy then revoke: SETUP FAILED";
+
     /// `apps/sockleak` (PM-88): after deleting the middle cap of a
     /// Socket → child → grandchild chain, a revoke of the Socket cap
     /// still took the grandchild, so the socket came back.

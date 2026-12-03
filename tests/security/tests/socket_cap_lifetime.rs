@@ -95,6 +95,22 @@ fn socket_is_closed_when_its_last_cap_goes_and_not_before() {
         "expected the PM-88 case to pass in both probes, got {orphan_ok}:\n{text}",
     );
 
+    // ADR-006: a copy is derived from its source, so revoking the
+    // source takes the copy — no revoked grant survives in a copy.
+    assert!(
+        !text.contains(markers::SOCKLEAK_COPY_SETUP),
+        "the copy-then-revoke case could not make its copy, so it tested nothing:\n{text}",
+    );
+    assert!(
+        !text.contains(markers::SOCKLEAK_COPY_SURVIVED),
+        "a cap_copy survived the revoke of its source (revocation bypass):\n{text}",
+    );
+    let copy_revoked = text.matches(markers::SOCKLEAK_COPY_REVOKED_OK).count();
+    assert_eq!(
+        copy_revoked, 2,
+        "expected the copy-then-revoke case to pass in both probes, got {copy_revoked}:\n{text}",
+    );
+
     // cap_revoke of the Net cap: the kernel closed the sockets the
     // cascade orphaned.
     assert!(

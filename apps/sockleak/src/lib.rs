@@ -13,6 +13,10 @@
 //!    must keep the socket, so one fewer is available. If the full
 //!    count is available the driver handed the same socket out twice
 //!    and the copy now names someone else's.
+//!    **2b. ADR-006**: **`cap_copy`** a Socket cap, then
+//!    **`cap_revoke`** the original. The copy is derived from it, so
+//!    it goes too and the socket must come back. If the copy survives
+//!    it keeps the socket: a holder could have kept a revoked grant.
 //! 3. **`cap_mint`** a child of a Socket cap, then **`cap_revoke`**
 //!    the Socket cap: parent and child go in one cascade and the
 //!    socket must come back.
@@ -125,6 +129,10 @@ const COPY_OK: &[u8] = b"[sockleak] cap_copy: the copy keeps its socket\r\n";
 const COPY_ALIAS: &[u8] = b"[sockleak] cap_copy: ALIAS, a held socket was handed out again\r\n";
 const REVOKE_OK: &[u8] = b"[sockleak] cap_revoke: sockets came back\r\n";
 const REVOKE_LEAK: &[u8] = b"[sockleak] cap_revoke: LEAK, sockets not returned\r\n";
+const COPY_REVOKED_OK: &[u8] = b"[sockleak] cap_copy then revoke: the copy went too\r\n";
+const COPY_SURVIVED: &[u8] =
+    b"[sockleak] cap_copy then revoke: SURVIVED, the copy kept a revoked socket\r\n";
+const COPY_SETUP: &[u8] = b"[sockleak] cap_copy then revoke: SETUP FAILED, no copy made\r\n";
 const ORPHAN_OK: &[u8] = b"[sockleak] cap_delete of a middle cap: revoke still reached it\r\n";
 const ORPHAN_LEAK: &[u8] =
     b"[sockleak] cap_delete of a middle cap: ORPHAN, the revoke missed a cap\r\n";
@@ -205,6 +213,28 @@ pub extern "C" fn _start() -> ! {
             COPY_ALIAS
         });
         close_grabbed(others);
+        let _ = unsafe { wasi::net_socket_close(COPY_SLOT) };
+    }
+
+    // 2b. ADR-006: the copy is a child of the original, so revoking
+    //     the original takes it and all `total` come back. A copy that
+    //     survives pins the socket: one fewer.
+    // SAFETY (whole block): extern host fns; each validates its own
+    // arguments.
+    if unsafe { wasi::net_socket_create(PROTO_TCP, FIRST_SOCKET_SLOT) } == 0 {
+        let copied = unsafe { wasi::cap_copy(FIRST_SOCKET_SLOT, COPY_SLOT) };
+        let _ = unsafe { wasi::cap_revoke(FIRST_SOCKET_SLOT) };
+        let back = grab_all();
+        print(if copied != 0 {
+            COPY_SETUP
+        } else if back == total {
+            COPY_REVOKED_OK
+        } else {
+            COPY_SURVIVED
+        });
+        close_grabbed(back);
+        // If the copy survived, release it so the cases below start
+        // from the same supply.
         let _ = unsafe { wasi::net_socket_close(COPY_SLOT) };
     }
 

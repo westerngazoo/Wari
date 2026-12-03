@@ -26,10 +26,18 @@
 //!
 //! | proc_id | role                                |
 //! |---------|-------------------------------------|
-//! | 0       | reserved (kernel-self / unused yet) |
+//! | 0       | the kernel's own CSpace: the root cap of every boot-time object (never runs) |
 //! | 1       | Tier-2 UART driver                  |
 //! | 2       | Tier-1 hello app                    |
 //! | 3..15   | unused (Phase 2+ multi-tenancy)     |
+//!
+//! ## Who derives from whom (ADR-006 step 2)
+//!
+//! Every cap a module holds is a child of a root cap the kernel keeps
+//! in its own CSpace (proc 0), installed by [`grant`]. The kernel can
+//! revoke any grant through the derivation tree, a provider holds no
+//! power over its clients, and each object's refcount counts exactly
+//! the caps naming it.
 //!
 //! ## Slot layout per CSpace
 //!
@@ -50,9 +58,10 @@
 
 use crate::error::KernelError;
 
-use super::cspace::CSpace;
+use super::cspace::{CSpace, MAX_PROCS};
 use super::grants::GrantSpec;
 use super::objects::Endpoint;
+use super::revoke::inc_refcount;
 use super::static_caps::{caps_for, ModuleId, Tier};
 use super::storage::{cspaces, object_pools};
 use super::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ, CAP_RIGHT_WRITE};
@@ -61,7 +70,7 @@ use super::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ, CAP_RIGHT_WRITE};
 // Phase-1b proc-id assignments
 // ─────────────────────────────────────────────────────────────────
 
-/// Process id reserved for kernel-self / unused in Phase 1b.
+/// Process id of the kernel's own CSpace (see [`PROC_ID_KERNEL`]).
 pub const PROC_ID_RESERVED: u8 = 0;
 /// Process id assigned to the signed Tier-2 UART driver.
 pub const PROC_ID_TIER2_UART: u8 = 1;
@@ -126,401 +135,36 @@ const SLOT_EXIT: u8 = 1;
 pub const SLOT_EVENTLOG: u8 = 4;
 
 // ─────────────────────────────────────────────────────────────────
-// init_root_caps
+// Kernel authorities (ADR-006 step 2)
 // ─────────────────────────────────────────────────────────────────
 
-/// Allocate kernel-resident endpoints and populate per-module
-/// CSpaces with root caps.
-///
-/// # Contract
-///
-/// - **Precondition**: `cspaces()` and `object_pools()` static
-///   storage is in its post-`const`-init state (i.e., zeroed /
-///   default — `boot.S` has run, `kmain` has not yet loaded any
-///   WASM module).
-/// - **Postcondition on success**:
-///   - `pools.endpoints` contains 2 allocated entries (the UART
-///     IPC endpoint and the kernel-exit endpoint).
-///   - `cspaces[PROC_ID_TIER2_UART]` slot 0 holds a `READ`-only cap
-///     to the UART endpoint.
-///   - `cspaces[PROC_ID_TIER1_HELLO]` slot 0 holds a `WRITE` cap to
-///     the UART endpoint and slot 1 holds a `WRITE` cap to the
-///     exit endpoint (subject to `caps_for` returning `stdout=true`
-///     and `exit=true`, which the Phase-0 default does).
-///   - Each endpoint's `refcount` equals the number of caps now
-///     referencing it (3 in total: 1 UART receive + 1 UART send + 1
-///     exit send, distributed 2/1 across the two endpoints).
-/// - **Errors**:
-///   - `KernelError::OutOfHandles` if the endpoint pool overflows
-///     (impossible in Phase 1b given pool capacity = 64 vs. 2
-///     allocations, but defensively returned).
-///
-/// # Why this is in `cap::boot` (not in main `boot.rs`)
-///
-/// `kernel/src/boot.rs` hosts the staged boot sequence (UART,
-/// banner, MMU, traps, …) — those stages know nothing about
-/// capabilities. `cap::boot::init_root_caps` is the
-/// cap-subsystem-internal initialization, called from `kmain` as
-/// one ordered stage among others but living next to the cap
-/// types it manipulates.
-pub fn init_root_caps() -> Result<(), KernelError> {
-    let pools = object_pools();
+/// The kernel's own CSpace. Process 0 never runs; its CSpace holds the
+/// root cap of every boot-time kernel object, and every cap a module
+/// holds is derived from one of them. The kernel can therefore revoke
+/// any authority it handed out, and a provider (the UART or net
+/// driver) holds no power over its clients' grants.
+pub const PROC_ID_KERNEL: u8 = PROC_ID_RESERVED;
 
-    // 1. Allocate the kernel-resident endpoints.
-    let uart_ipc_ep = pools.endpoints.alloc(Endpoint::new())?;
-    let kernel_exit_ep = pools.endpoints.alloc(Endpoint::new())?;
-    // Remembered for runtime tenant creation: a dynamically spawned
-    // Tier-1 (runtime::modreg) needs caps on the SAME stdout/exit
-    // endpoints the boot tenants use, long after these locals are
-    // gone. SAFETY: INV-1 + INV-8 — written once here during
-    // single-threaded boot, read only by install_tier1_dynamic.
-    unsafe {
-        BOOT_TIER1_EPS = Some((uart_ipc_ep, kernel_exit_ep));
-    }
+/// Authority slots in the kernel's CSpace.
+const AUTH_UART_EP: u8 = 0;
+const AUTH_EXIT_EP: u8 = 1;
+const AUTH_NET: u8 = 2;
+const AUTH_IPC_DEMO_EP: u8 = 3;
+const AUTH_NIC_NOTIF: u8 = 4;
+const AUTH_EVENTLOG: u8 = 5;
 
-    // Drop the borrow on `pools` so we can take a fresh borrow on
-    // `cspaces` next without aliasing-related grief. (See storage.rs
-    // SAFETY contract.) After this point we re-acquire `pools` via a
-    // helper to bump refcounts.
-    let _ = pools;
-    let cs = cspaces();
+const RW: u8 = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
 
-    // 2. Tier-2 UART driver: receive cap on uart_ipc_ep.
-    let tier2_caps = caps_for(Tier::Two, ModuleId::Tier2Uart);
-    if tier2_caps.mmio_uart {
-        install_root_cap(
-            &mut cs[PROC_ID_TIER2_UART as usize],
-            SLOT_PRIMARY,
-            ObjectKind::Endpoint,
-            uart_ipc_ep,
-            CAP_RIGHT_READ,
-        )?;
-    }
-
-    // 3. Tier-1 hello (instance A, proc_id=2): send cap on
-    //    uart_ipc_ep (stdout) + send cap on kernel_exit_ep (exit).
-    let tier1_caps = caps_for(Tier::One, ModuleId::Tier1Hello);
-    install_tier1_caps(
-        cs,
-        PROC_ID_TIER1_HELLO,
-        &tier1_caps,
-        uart_ipc_ep,
-        kernel_exit_ep,
-    )?;
-
-    // 4. Tier-1 hello (instance B, proc_id=3): identical caps as
-    //    instance A but in a separate CSpace. The two instances run
-    //    sequentially under the Phase-1b scheduler; they share the
-    //    same WASM blob but their cap state is isolated.
-    install_tier1_caps(
-        cs,
-        PROC_ID_TIER1_HELLO_B,
-        &tier1_caps,
-        uart_ipc_ep,
-        kernel_exit_ep,
-    )?;
-
-    // 4b. Socket-leak probes A and B (`apps/sockleak`): the same
-    //     stdout + exit caps. `caps_for` maps both module ids to the
-    //     default Tier-1 set (host-tested in wari-cap).
-    for pid in [PROC_ID_TIER1_SOCKLEAK_A, PROC_ID_TIER1_SOCKLEAK_B] {
-        install_tier1_caps(cs, pid, &tier1_caps, uart_ipc_ep, kernel_exit_ep)?;
-    }
-
-    // 5. Bump refcounts on the endpoints, allocate the Net pool
-    //    entry for the NIC, install the Net cap in the net
-    //    driver's CSpace. We re-take the pools borrow now that
-    //    we're done with cspaces.
-    let _ = cs;
-    let pools = object_pools();
-
-    // 5a. Allocate the NIC kernel object (Phase 1b QEMU = VirtIO,
-    //     nic_kind=0; VF2 = GMAC, nic_kind=1). The driver will
-    //     set initialized=true after PR Net-4b's NIC bring-up.
-    #[cfg(feature = "qemu")]
-    let nic_kind = 0u8;
-    #[cfg(feature = "vf2")]
-    let nic_kind = 1u8;
-    // R2S first-light never reaches init_root_caps (kmain halts before
-    // it), but this must compile. The Ky X1 NIC is not yet named; 0 is a
-    // placeholder that is never observed.
-    #[cfg(feature = "r2s")]
-    let nic_kind = 0u8;
-    let net_pool_idx = pools.nets.alloc(super::objects::Net::new(nic_kind))?;
-    if let Some(net) = pools.nets.get_mut(net_pool_idx) {
-        // The driver's root cap (slot 0) plus one derived cap in
-        // each baked Tier-1 CSpace (slot SLOT_NET = 2). PR Net-6b.
-        net.refcount = 1 + BAKED_TIER1_PROCS.len() as u16;
-    }
-
-    // 5b. Install the Net cap (READ + WRITE) at the net driver's
-    //     CSpace slot 0. PR Net-4b will use this to drive the NIC
-    //     via wari::net_mmio_*. The driver running with no Net cap
-    //     (e.g., if the alloc above OOMs) hits E_PERM on its first
-    //     MMIO call, which is the safe failure mode.
-    {
-        let _ = pools; // drop pools borrow before re-acquiring cspaces
-        let cs = cspaces();
-        let net_cs = &mut cs[PROC_ID_TIER2_NET as usize];
-        install_root_cap(
-            net_cs,
-            SLOT_PRIMARY,
-            ObjectKind::Net,
-            net_pool_idx,
-            CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-        )?;
-        // PR Net-6b: install Net cap into every baked Tier-1 CSpace.
-        for pid in BAKED_TIER1_PROCS {
-            install_tier1_net_cap(cs, pid, net_pool_idx)?;
-        }
-    }
-
-    // 5b-ipc (Option B brick 3b). One shared demo IPC endpoint,
-    // READ+WRITE cap at SLOT_IPC in both Tier-1 hello CSpaces —
-    // the channel for the cross-tenant call/recv/reply demo.
-    {
-        let pools = object_pools();
-        let demo_ep_idx = pools.endpoints.alloc(Endpoint::new())?;
-        if let Some(ep) = pools.endpoints.get_mut(demo_ep_idx) {
-            ep.refcount = 2; // one cap in each hello CSpace
-        }
-        let _ = pools;
-        let cs = cspaces();
-        for pid in [PROC_ID_TIER1_HELLO, PROC_ID_TIER1_HELLO_B] {
-            install_root_cap(
-                &mut cs[pid as usize],
-                SLOT_IPC,
-                ObjectKind::Endpoint,
-                demo_ep_idx,
-                CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-            )?;
-        }
-    }
-    let pools = object_pools();
-
-    // 5c. Allocate a Notification for the NIC IRQ and bind it to
-    //     the platform's NIC IRQ line. PR Net-1 landed the PLIC
-    //     dispatch + bind machinery; PR Net-4c wires it up with
-    //     real allocations now that the net driver actually wants
-    //     to wait on them.
-    let nic_notif_idx = pools
-        .notifications
-        .alloc(super::objects::Notification::new())?;
-    if let Some(notif) = pools.notifications.get_mut(nic_notif_idx) {
-        notif.refcount = 1; // the driver's cap on this notification
-    }
-
-    let _ = pools; // drop borrow before re-acquiring cspaces
-    let cs = cspaces();
-    let net_cs = &mut cs[PROC_ID_TIER2_NET as usize];
-    // SLOT_NIC_NOTIF (= 1) is the second cap in the driver's CSpace.
-    // The driver calls wari::notification_wait(1) to block on
-    // packet-arrival IRQs.
-    install_root_cap(
-        net_cs,
-        1,
-        ObjectKind::Notification,
-        nic_notif_idx,
-        CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-    )?;
-    let _ = cs;
-
-    // Bind the IRQ source. QEMU virt routes VirtIO MMIO devices to
-    // PLIC IRQs starting at 1 (per the QEMU virt machine.c); the
-    // 4th VirtIO MMIO device (which is where we put VirtIO-net at
-    // 0x10008000) is IRQ 8. VF2 GMAC IRQ numbers come in Phase 1c.
-    #[cfg(feature = "qemu")]
-    let nic_irq: u32 = 8;
-    #[cfg(feature = "vf2")]
-    let nic_irq: u32 = 0; // sentinel; not used because vf2 driver is stub
-    #[cfg(feature = "qemu")]
-    {
-        crate::mmio::plic::bind_irq_to_notification(nic_irq, nic_notif_idx)?;
-        crate::mmio::plic::enable_irq(nic_irq, 1)?;
-    }
-    #[cfg(feature = "vf2")]
-    {
-        let _ = nic_irq;
-    }
-
-    let pools = object_pools();
-
-    // UART ep refs: 1 for Tier-2 (if mmio_uart), plus 1 per Tier-1
-    // instance (if stdout).
-    let baked_tier1 = BAKED_TIER1_PROCS.len() as u16;
-    let uart_refs = (tier2_caps.mmio_uart as u16) + baked_tier1 * (tier1_caps.stdout as u16);
-    // Exit ep refs: 1 per Tier-1 instance (if exit).
-    let exit_refs = baked_tier1 * (tier1_caps.exit as u16);
-    if let Some(ep) = pools.endpoints.get_mut(uart_ipc_ep) {
-        ep.refcount = ep.refcount.saturating_add(uart_refs);
-    }
-    if let Some(ep) = pools.endpoints.get_mut(kernel_exit_ep) {
-        ep.refcount = ep.refcount.saturating_add(exit_refs);
-    }
-
-    Ok(())
-}
-
-/// Install Tier-1 stdout + exit root caps into the CSpace at
-/// `proc_id`, reading the on/off flags from `tier1_caps`.
-/// The (uart_ipc, kernel_exit) endpoint pool indices allocated by
-/// `init_root_caps`, kept so runtime tenant creation can reference
-/// the same kernel objects. `None` until boot cap-init has run.
-static mut BOOT_TIER1_EPS: Option<(u16, u16)> = None;
-
-/// Install the MINIMAL Tier-1 cap set into a dynamic tenant's CSpace.
-///
-/// Runtime counterpart of the boot-time `install_tier1_caps` calls —
-/// same helper, same endpoints, but deliberately nothing beyond
-/// stdout + exit: no Net cap, no IPC endpoint, no demo extras. Wider
-/// authority for a runtime tenant is always an explicit later grant
-/// (the AI-layer Supervisor), never a default. See
-/// `runtime::modreg`'s module docs for the whole authority story.
-///
-/// # Contract
-///
-/// - Precondition: `init_root_caps` has completed (it records the
-///   endpoint indices this reads); `proc_id < MAX_PROCS` and its
-///   CSpace is unused (the registry allocates fresh proc_ids, so a
-///   collision would be a registry bug, not an operator error).
-/// - Postcondition: the CSpace at `proc_id` holds stdout + exit caps
-///   at the standard slots; nothing else.
-/// - Errors: `KernelError::InvalidArgument` if `proc_id` is out of
-///   range or boot cap-init has not run.
-/// - Panics: never.
-/// Install a runtime-loaded module's cap set: the unconditional
-/// baseline (stdout + exit) plus exactly the optional authorities in
-/// `granted` — the **already-attenuated** result of the Supervisor's
-/// `requested & ceiling`. This function installs; it does not decide.
-/// The deciding — attenuation — happens in `modreg::spawn_with_grants`
-/// against `wari_cap::grants` and is host-tested there and in the
-/// pure crate; here we only wire the granted bits to CSpace slots.
-///
-/// This replaces the former `install_tier1_dynamic` /
-/// `install_tier1_guard` pair: a guard is no longer a hardcoded role,
-/// just a module whose `granted` set happens to include
-/// [`GrantSpec::EVENTLOG`].
-///
-/// # Contract
-///
-/// - Precondition: `init_root_caps` has completed (records the
-///   endpoint indices this reads); `proc_id < MAX_PROCS`.
-/// - Postcondition: the CSpace at `proc_id` is cleared, then holds
-///   stdout + exit, plus an `EventLog` READ cap iff `granted`
-///   contains `EVENTLOG`. No authority outside `granted` is present.
-/// - Errors: `InvalidArgument` if `proc_id` is out of range or boot
-///   cap-init has not run.
-/// - Panics: never.
-pub fn install_tier1_grants(proc_id: u8, granted: GrantSpec) -> Result<(), KernelError> {
-    if (proc_id as usize) >= super::cspace::MAX_PROCS {
-        return Err(KernelError::InvalidArgument);
-    }
-    // SAFETY: INV-8 — read-only access to a value written once during
-    // boot; INV-1 makes the read race-free.
-    let Some((uart_ipc_ep, kernel_exit_ep)) = (unsafe { BOOT_TIER1_EPS }) else {
-        return Err(KernelError::InvalidArgument);
-    };
-    let cs = cspaces();
-    // Clear the whole CSpace FIRST, then install only the granted
-    // caps. `install_tier1_caps` writes only the slots it grants, so
-    // without this a proc_id reused after a future reaper reclaims it
-    // would inherit the PRIOR tenant's caps in the untouched slots —
-    // e.g. an EVENTLOG cap surviving into a plain tenant (found in the
-    // adversarial review of the guard brick). No reaper recycles
-    // proc_ids today, so this is forward-safety; it makes the leak
-    // structurally impossible rather than relying on nobody reusing a
-    // slot. `check_cap` is generation-blind, so clearing at grant
-    // time is the durable fix. The reset goes through `wari-cap`,
-    // which refuses it if a cap here is linked to another CSpace
-    // (INV-33: replacing it would leave those links dangling).
-    wari_cap::revoke::reset_isolated(cs, proc_id)?;
-    let tier1_caps = caps_for(Tier::One, ModuleId::Dynamic(0));
-    install_tier1_caps(cs, proc_id, &tier1_caps, uart_ipc_ep, kernel_exit_ep)?;
-
-    if granted.contains(GrantSpec::EVENTLOG) {
-        // EventLog is a singleton facility (one kernel ring), so the
-        // cap names authority, not a pool object: pool_index is
-        // unused, and `check_cap` validates kind + rights only.
-        install_root_cap(
-            &mut cs[proc_id as usize],
-            SLOT_EVENTLOG,
-            ObjectKind::EventLog,
-            0,
-            CAP_RIGHT_READ,
-        )?;
-    }
-    // GrantSpec::NET is never in any current ceiling, so it is never
-    // present in `granted` — a dynamic Net-install path lands with the
-    // networked-module attestation brick, not here.
-    Ok(())
-}
-
-fn install_tier1_caps(
-    cs: &mut [super::cspace::CSpace],
-    proc_id: u8,
-    tier1_caps: &super::Caps,
-    uart_ipc_ep: u16,
-    kernel_exit_ep: u16,
-) -> Result<(), KernelError> {
-    let tier1_cs = &mut cs[proc_id as usize];
-    if tier1_caps.stdout {
-        install_root_cap(
-            tier1_cs,
-            SLOT_PRIMARY,
-            ObjectKind::Endpoint,
-            uart_ipc_ep,
-            CAP_RIGHT_WRITE,
-        )?;
-    }
-    if tier1_caps.exit {
-        install_root_cap(
-            tier1_cs,
-            SLOT_EXIT,
-            ObjectKind::Endpoint,
-            kernel_exit_ep,
-            CAP_RIGHT_WRITE,
-        )?;
-    }
-    Ok(())
-}
-
-/// Install the Tier-1 Net cap (PR Net-6b). Derived from the
-/// driver's root Net cap — same `pool_index`, refcount-managed
-/// at the pool level. Granted READ + WRITE so the calling
-/// Tier-1 can socket_create / socket_close. Phase-1b grants the
-/// same Net cap to every Tier-1 in the demo; Phase 2+ ties the
-/// grant to a manifest-declared capability request.
-pub(super) fn install_tier1_net_cap(
-    cs: &mut [super::cspace::CSpace],
-    proc_id: u8,
-    net_pool_idx: u16,
-) -> Result<(), KernelError> {
-    install_root_cap(
-        &mut cs[proc_id as usize],
-        SLOT_NET,
-        ObjectKind::Net,
-        net_pool_idx,
-        CAP_RIGHT_READ | CAP_RIGHT_WRITE,
-    )
-}
-
-/// Install a root cap (no parent — `parent = CapId::ROOT`) into a
-/// CSpace slot. Used only by boot-time root-cap construction.
-///
-/// Phase-1b root caps:
-///   - have `parent = CapId::ROOT` (no derivation chain above them);
-///   - carry the slot's current generation (`CSpace::insert_root`);
-///   - have `badge = 0` (Phase-1b does not badge the boot-time caps;
-///     PR 3 mints badged children when Tier-1 sends on the
-///     endpoint).
-fn install_root_cap(
-    cs: &mut CSpace,
+/// Install one kernel authority: a root cap over `pool_index` in the
+/// kernel's CSpace, counted as one reference.
+fn install_authority(
+    cs: &mut [CSpace; MAX_PROCS],
     slot: u8,
     kind: ObjectKind,
     pool_index: u16,
     rights: u8,
 ) -> Result<(), KernelError> {
-    cs.insert_root(
+    cs[PROC_ID_KERNEL as usize].insert_root(
         slot,
         Cap {
             badge: 0,
@@ -530,5 +174,202 @@ fn install_root_cap(
             kind,
             rights,
         },
-    )
+    )?;
+    inc_refcount(kind, pool_index);
+    Ok(())
+}
+
+/// Grant `(proc_id, slot)` a cap derived from the kernel authority at
+/// `authority`, with `rights` and `badge`.
+///
+/// # Contract
+///
+/// - **Postcondition on success**: the slot holds a child of the
+///   authority (`Cap::derive`: rights ⊆ the authority's, same kind and
+///   object, INV-10/INV-16), linked under it in the derivation tree
+///   (INV-33), and the object's refcount counts it.
+/// - **Errors**: `InvalidArgument` if the authority slot is empty (boot
+///   cap-init has not run), the target is occupied or out of range;
+///   `PermissionDenied` if `rights` exceed the authority's. Nothing is
+///   changed on error.
+/// - **Panics**: never.
+fn grant(
+    cs: &mut [CSpace; MAX_PROCS],
+    proc_id: u8,
+    slot: u8,
+    authority: u8,
+    rights: u8,
+    badge: u32,
+) -> Result<(), KernelError> {
+    let kernel = &cs[PROC_ID_KERNEL as usize];
+    let parent = kernel.get(authority);
+    let id = CapId::new(PROC_ID_KERNEL, authority, kernel.generation(authority));
+    let child = Cap::derive(&parent, id, rights, badge)?;
+    wari_cap::revoke::insert(cs, proc_id, slot, child)?;
+    inc_refcount(child.kind, child.pool_index);
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────
+// init_root_caps
+// ─────────────────────────────────────────────────────────────────
+
+/// Allocate the boot-time kernel objects, install their root caps in
+/// the kernel's CSpace, and grant each known module its caps per the
+/// static `caps_for(Tier, ModuleId)` table.
+///
+/// # Contract
+///
+/// - **Precondition**: `cspaces()` and `object_pools()` static storage
+///   is in its post-`const`-init state (`kmain` has not yet loaded any
+///   WASM module).
+/// - **Postcondition on success**:
+///   - The kernel's CSpace (proc 0) holds one root cap per object: the
+///     UART and exit endpoints, the Net object, the demo IPC endpoint,
+///     the NIC notification and the EventLog facility.
+///   - Every module cap is a child of one of those roots: UART driver
+///     READ on the UART endpoint; each baked Tier-1 WRITE on stdout and
+///     exit, READ|WRITE on the demo endpoint and READ|WRITE on Net,
+///     badged with its proc id; the net driver READ|WRITE on Net and on
+///     the NIC notification.
+///   - Every object's refcount equals the number of caps naming it.
+/// - **Errors**: `OutOfHandles` if a pool overflows; `InvalidArgument`
+///   if a slot is already occupied. Either way boot stops.
+///
+/// # Why this is in `cap::boot` (not in main `boot.rs`)
+///
+/// `kernel/src/boot.rs` hosts the staged boot sequence (UART, banner,
+/// MMU, traps, …) — those stages know nothing about capabilities.
+pub fn init_root_caps() -> Result<(), KernelError> {
+    let pools = object_pools();
+    let uart_ipc_ep = pools.endpoints.alloc(Endpoint::new())?;
+    let kernel_exit_ep = pools.endpoints.alloc(Endpoint::new())?;
+    let demo_ep = pools.endpoints.alloc(Endpoint::new())?;
+    // Phase 1b QEMU = VirtIO (nic_kind 0); VF2 = GMAC (1). R2S
+    // first-light never reaches init_root_caps (kmain halts before
+    // it), but this must compile; 0 is a placeholder never observed.
+    #[cfg(feature = "qemu")]
+    let nic_kind = 0u8;
+    #[cfg(feature = "vf2")]
+    let nic_kind = 1u8;
+    #[cfg(feature = "r2s")]
+    let nic_kind = 0u8;
+    let net = pools.nets.alloc(super::objects::Net::new(nic_kind))?;
+    let nic_notif = pools
+        .notifications
+        .alloc(super::objects::Notification::new())?;
+    let _ = pools; // drop the borrow before taking cspaces (storage.rs)
+
+    let cs = cspaces();
+    install_authority(cs, AUTH_UART_EP, ObjectKind::Endpoint, uart_ipc_ep, RW)?;
+    install_authority(cs, AUTH_EXIT_EP, ObjectKind::Endpoint, kernel_exit_ep, RW)?;
+    install_authority(cs, AUTH_NET, ObjectKind::Net, net, RW)?;
+    install_authority(cs, AUTH_IPC_DEMO_EP, ObjectKind::Endpoint, demo_ep, RW)?;
+    install_authority(cs, AUTH_NIC_NOTIF, ObjectKind::Notification, nic_notif, RW)?;
+    // EventLog is a singleton facility (one kernel ring): the cap names
+    // authority, not a pool object, so pool_index is unused.
+    install_authority(cs, AUTH_EVENTLOG, ObjectKind::EventLog, 0, CAP_RIGHT_READ)?;
+
+    // Tier-2 UART driver: receives on the UART endpoint.
+    if caps_for(Tier::Two, ModuleId::Tier2Uart).mmio_uart {
+        grant(
+            cs,
+            PROC_ID_TIER2_UART,
+            SLOT_PRIMARY,
+            AUTH_UART_EP,
+            CAP_RIGHT_READ,
+            0,
+        )?;
+    }
+
+    // Tier-2 net driver: drives the NIC (slot 0) and waits on its IRQ
+    // notification (slot 1, `wari::notification_wait(1)`). Without the
+    // Net cap its first MMIO call is refused with E_PERM — the safe
+    // failure mode.
+    grant(cs, PROC_ID_TIER2_NET, SLOT_PRIMARY, AUTH_NET, RW, 0)?;
+    grant(cs, PROC_ID_TIER2_NET, 1, AUTH_NIC_NOTIF, RW, 0)?;
+
+    // Baked Tier-1 tenants: stdout + exit, a Net cap badged with the
+    // tenant's proc id (per-tenant identity for socket accounting),
+    // and the demo IPC endpoint (hello A/B call each other through it;
+    // the probes hold it unused, as before).
+    let tier1_caps = caps_for(Tier::One, ModuleId::Tier1Hello);
+    for pid in BAKED_TIER1_PROCS {
+        install_tier1_caps(cs, pid, &tier1_caps)?;
+        grant(cs, pid, SLOT_NET, AUTH_NET, RW, pid as u32)?;
+    }
+    for pid in [PROC_ID_TIER1_HELLO, PROC_ID_TIER1_HELLO_B] {
+        grant(cs, pid, SLOT_IPC, AUTH_IPC_DEMO_EP, RW, 0)?;
+    }
+
+    // Bind the NIC IRQ. QEMU virt routes VirtIO MMIO devices to PLIC
+    // IRQs starting at 1; the 4th device (VirtIO-net at 0x10008000) is
+    // IRQ 8. The VF2 GMAC driver polls, so nothing is bound there.
+    #[cfg(feature = "qemu")]
+    {
+        let nic_irq: u32 = 8;
+        crate::mmio::plic::bind_irq_to_notification(nic_irq, nic_notif)?;
+        crate::mmio::plic::enable_irq(nic_irq, 1)?;
+    }
+
+    Ok(())
+}
+
+/// Install a runtime-loaded module's cap set: the unconditional
+/// baseline (stdout + exit) plus exactly the optional authorities in
+/// `granted` — the **already-attenuated** result of the Supervisor's
+/// `requested & ceiling`. This function installs; it does not decide.
+/// The deciding — attenuation — happens in `modreg::spawn_with_grants`
+/// against `wari_cap::grants` and is host-tested there and in the
+/// pure crate; here we only wire the granted bits to CSpace slots.
+///
+/// # Contract
+///
+/// - Precondition: `init_root_caps` has completed (the kernel
+///   authorities exist); `proc_id < MAX_PROCS`.
+/// - Postcondition: the CSpace at `proc_id` is cleared, then holds
+///   stdout + exit, plus an `EventLog` READ cap iff `granted` contains
+///   `EVENTLOG` — each a counted child of a kernel authority. No
+///   authority outside `granted` is present.
+/// - Errors: `InvalidArgument` if `proc_id` is out of range, boot
+///   cap-init has not run, or the CSpace is still linked to another
+///   one (`reset_isolated`, INV-33).
+/// - Panics: never.
+pub fn install_tier1_grants(proc_id: u8, granted: GrantSpec) -> Result<(), KernelError> {
+    if (proc_id as usize) >= MAX_PROCS || proc_id == PROC_ID_KERNEL {
+        return Err(KernelError::InvalidArgument);
+    }
+    let cs = cspaces();
+    // Clear the whole CSpace FIRST, then install only the granted caps,
+    // so a reused proc_id never inherits the prior tenant's caps in the
+    // untouched slots. The reset goes through `wari-cap`, which refuses
+    // it while a cap here is still linked to another CSpace — every
+    // tenant cap is a child of a kernel authority, so a reused proc id
+    // needs a revoke-based teardown first (INV-33).
+    wari_cap::revoke::reset_isolated(cs, proc_id)?;
+    let tier1_caps = caps_for(Tier::One, ModuleId::Dynamic(0));
+    install_tier1_caps(cs, proc_id, &tier1_caps)?;
+    if granted.contains(GrantSpec::EVENTLOG) {
+        grant(cs, proc_id, SLOT_EVENTLOG, AUTH_EVENTLOG, CAP_RIGHT_READ, 0)?;
+    }
+    // GrantSpec::NET is never in any current ceiling, so it is never
+    // present in `granted`. When the networked-module attestation brick
+    // lands, it grants `AUTH_NET` here, badged with `proc_id`, exactly
+    // as `init_root_caps` does for the baked tenants.
+    Ok(())
+}
+
+/// Grant a Tier-1 its stdout + exit caps, per the flags in `tier1_caps`.
+fn install_tier1_caps(
+    cs: &mut [CSpace; MAX_PROCS],
+    proc_id: u8,
+    tier1_caps: &super::Caps,
+) -> Result<(), KernelError> {
+    if tier1_caps.stdout {
+        grant(cs, proc_id, SLOT_PRIMARY, AUTH_UART_EP, CAP_RIGHT_WRITE, 0)?;
+    }
+    if tier1_caps.exit {
+        grant(cs, proc_id, SLOT_EXIT, AUTH_EXIT_EP, CAP_RIGHT_WRITE, 0)?;
+    }
+    Ok(())
 }

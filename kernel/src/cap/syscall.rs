@@ -276,9 +276,12 @@ pub fn cap_mint_impl(
 
 /// `wari::cap_copy(src_slot, target_slot) -> i32`.
 ///
-/// Same-rights duplicate of the cap at `src_slot` into `target_slot`.
-/// The new cap shares the parent of the source (sibling, not child).
-/// Used by callers who want two slots referencing the same cap.
+/// Same-rights, same-badge duplicate of the cap at `src_slot` into
+/// `target_slot`, **derived from the source** (ADR-006): revoking the
+/// source, or any ancestor, takes the copy with it. A copy that shared
+/// the source's parent instead would let a holder keep a revoked
+/// grant — for a root, one that no revoke reaches at all. seL4 treats
+/// `Copy` as a `Mint` with the source's rights.
 pub fn cap_copy_impl(proc_id: u8, src_slot: u32, target_slot: u32) -> i32 {
     if (proc_id as usize) >= MAX_PROCS {
         return E_INVAL;
@@ -289,11 +292,19 @@ pub fn cap_copy_impl(proc_id: u8, src_slot: u32, target_slot: u32) -> i32 {
     let src_slot = src_slot as u8;
     let target_slot = target_slot as u8;
 
-    // Copy is a sibling — same parent as src, same rights; `insert`
-    // gives it the target slot's generation and refuses an occupied
-    // target.
-    let copied = cspaces()[proc_id as usize].get(src_slot);
-    if copied.is_empty() || insert(proc_id, target_slot, copied).is_err() {
+    // Derive with the source's own rights and badge (INV-10 holds with
+    // equality); `insert` links it under the source and refuses an
+    // occupied target.
+    let copied = {
+        let space = &cspaces()[proc_id as usize];
+        let src = space.get(src_slot);
+        let src_id = CapId::new(proc_id, src_slot, space.generation(src_slot));
+        match Cap::derive(&src, src_id, src.rights, src.badge) {
+            Ok(c) => c,
+            Err(_) => return E_INVAL,
+        }
+    };
+    if insert(proc_id, target_slot, copied).is_err() {
         return E_INVAL;
     }
     inc_refcount(copied.kind, copied.pool_index);
