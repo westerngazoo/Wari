@@ -95,6 +95,23 @@ fn socket_is_closed_when_its_last_cap_goes_and_not_before() {
         "expected the PM-88 case to pass in both probes, got {orphan_ok}:\n{text}",
     );
 
+    // ADR-006 step 2: each tenant's Net cap is badged with its proc id
+    // and the badge survives a re-badge attempt (INV-15).
+    for bad in [
+        markers::SOCKLEAK_BADGE_WRONG,
+        markers::SOCKLEAK_BADGE_REBADGED,
+    ] {
+        assert!(
+            !text.contains(bad),
+            "Net badge check failed ({bad}):\n{text}"
+        );
+    }
+    let badge_ok = text.matches(markers::SOCKLEAK_BADGE_OK).count();
+    assert_eq!(
+        badge_ok, 2,
+        "expected the Net badge check to pass in both probes, got {badge_ok}:\n{text}",
+    );
+
     // ADR-006: a copy is derived from its source, so revoking the
     // source takes the copy — no revoked grant survives in a copy.
     assert!(

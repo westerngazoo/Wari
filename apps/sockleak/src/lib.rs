@@ -77,6 +77,9 @@ mod wasi {
         pub fn cap_revoke(slot: u32) -> i32;
         /// The caller's proc id.
         pub fn proc_self() -> i32;
+        /// Write the 8-byte `CapInfo` (kind, rights, pad, badge LE) of
+        /// the cap at `slot` to `out`. 0 on success.
+        pub fn cap_lookup(slot: u32, out: *mut u8) -> i32;
     }
 
     /// WASI Preview 1 `iovec` — `(buf, buf_len)`.
@@ -105,6 +108,12 @@ const COPY_SLOT: u32 = 32;
 /// Slot for the grandchild in the PM-88 case (3b). Outside the grab
 /// range and distinct from `COPY_SLOT`.
 const GRANDCHILD_SLOT: u32 = 33;
+
+/// Slot for the re-badge attempt (case 0). Outside the grab range.
+const REBADGE_SLOT: u32 = 34;
+
+/// The badge the re-badge attempt asks for: no tenant has this id.
+const FORGED_BADGE: u32 = 99;
 /// READ | WRITE, as `wari_cap::types` numbers cap rights — what a
 /// Socket cap carries.
 const RIGHTS_READ_WRITE: u32 = 0b11;
@@ -122,6 +131,9 @@ const PROTO_TCP: u32 = 1;
 
 // Console lines. The security tests match on these; keep them in
 // step with `tests/security/src/lib.rs::markers`.
+const BADGE_OK: &[u8] = b"[sockleak] Net badge: my proc id, kept on a re-badge\r\n";
+const BADGE_WRONG: &[u8] = b"[sockleak] Net badge: WRONG, not my proc id\r\n";
+const BADGE_REBADGED: &[u8] = b"[sockleak] Net badge: REBADGED, a child took another identity\r\n";
 const NONE_LEFT: &[u8] = b"[sockleak] no socket available\r\n";
 const DELETE_OK: &[u8] = b"[sockleak] cap_delete: sockets came back\r\n";
 const DELETE_LEAK: &[u8] = b"[sockleak] cap_delete: LEAK, sockets not returned\r\n";
@@ -154,6 +166,17 @@ fn print(s: &[u8]) {
 
 /// Create sockets into consecutive slots from `FIRST_SOCKET_SLOT`
 /// until the kernel refuses. Returns how many were created.
+/// The badge of the cap at `slot`, or `None` if the lookup failed.
+fn badge_of(slot: u32) -> Option<u32> {
+    let mut info = [0u8; 8];
+    // SAFETY: extern host fn; it bounds-checks `slot` and the 8-byte
+    // write into this module's linear memory.
+    if unsafe { wasi::cap_lookup(slot, info.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    Some(u32::from_le_bytes([info[4], info[5], info[6], info[7]]))
+}
+
 fn grab_all() -> u32 {
     let mut held: u32 = 0;
     while held < MAX_GRAB {
@@ -178,6 +201,21 @@ fn close_grabbed(count: u32) {
 /// WASI module entry point. Never returns normally.
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    // 0. ADR-006 step 2: the kernel badges a tenant's Net cap with the
+    //    tenant's proc id, and a child minted with another badge keeps
+    //    that identity (a badged cap cannot be re-badged, INV-15).
+    // SAFETY (whole block): extern host fns; each validates its own
+    // arguments.
+    let me = unsafe { wasi::proc_self() } as u32;
+    let minted = unsafe { wasi::cap_mint(SLOT_NET, REBADGE_SLOT, RIGHTS_READ_WRITE, FORGED_BADGE) };
+    print(match (badge_of(SLOT_NET), minted, badge_of(REBADGE_SLOT)) {
+        (None, _, _) => BADGE_WRONG,
+        (Some(b), _, _) if b != me => BADGE_WRONG,
+        (_, 0, Some(child)) if child == me => BADGE_OK,
+        _ => BADGE_REBADGED,
+    });
+    let _ = unsafe { wasi::cap_delete(REBADGE_SLOT) };
+
     // How many sockets the driver can give this tenant right now.
     let total = grab_all();
     if total == 0 {
@@ -306,9 +344,9 @@ pub extern "C" fn _start() -> ! {
 // one-source discipline).
 #[link_section = "wari_driver_manifest"]
 #[used]
-static WARI_MANIFEST: [u8; wari_driver_iface::manifest_size(1, 9)] = {
+static WARI_MANIFEST: [u8; wari_driver_iface::manifest_size(1, 10)] = {
     use wari_driver_iface::FuncSig::{U32Unit, U32x4I32, U32xU32I32, UnitI32, UnitUnit, U32I32};
-    wari_driver_iface::build_manifest::<{ wari_driver_iface::manifest_size(1, 9) }>(
+    wari_driver_iface::build_manifest::<{ wari_driver_iface::manifest_size(1, 10) }>(
         wari_driver_iface::DriverKind::Tier1App,
         &[(b"_start", UnitUnit)],
         &[
@@ -321,6 +359,7 @@ static WARI_MANIFEST: [u8; wari_driver_iface::manifest_size(1, 9)] = {
             (b"wari", b"cap_delete", U32I32),
             (b"wari", b"cap_revoke", U32I32),
             (b"wari", b"proc_self", UnitI32),
+            (b"wari", b"cap_lookup", U32xU32I32),
         ],
     )
 };

@@ -238,7 +238,10 @@ parent's badge and ignores the requested one, so a tenant cannot mint
 a cap that claims another tenant's identity. This is seL4's rule that
 a badged capability cannot be re-badged. Host tests:
 `derive_of_a_badged_parent_keeps_its_badge` and
-`derive_net_carries_badge`. Kani: `derive_never_rebadges`.
+`derive_net_carries_badge`. Kani: `derive_never_rebadges`, written but not
+run yet. On QEMU, `apps/sockleak` checks that its Net badge is its proc
+id and that a child minted with another badge keeps it
+(`socket_cap_lifetime.rs`, `SOCKLEAK_BADGE_OK` in both probes).
 
 Not covered yet: the badge an IPC receiver sees is the one the *sender
 wrote into its message* (`kernel/src/ipc.rs`, `decode_msg`), not the
@@ -849,6 +852,12 @@ exactness is an invariant rather than a cache.
   reused: `modreg` allocates only ids whose process-table entry is
   empty, and nothing empties one. A reused id would make the spawn fail
   safely with `InvalidArgument`; it would not inherit caps.
+- An `install_tier1_grants` that fails after its first grant. The
+  CSpace keeps its partial grants and stays linked to proc 0. The proc
+  id is still free in the table, and `modreg` hands out the lowest free
+  id, so every later spawn would land on it and fail. It is
+  unreachable today: once boot cap-init has run, every grant's
+  preconditions hold. The revoke-based teardown removes the case.
 - `MAX_PROCS` reaches 256. `SlotRef` packs `(proc, slot)` into 16 bits
   with `u16::MAX` as NIL, so `(255, 255)` would alias NIL. A
   compile-time assertion in `wari_cap::tree` fails first.

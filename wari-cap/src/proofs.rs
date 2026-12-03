@@ -196,11 +196,25 @@ fn cap_size_is_16_bytes() {
 
 /// **INV-15** (badges): a child of a badged parent carries the
 /// parent's badge whatever badge was requested; a kind that does not
-/// carry badges never gets one.
+/// carry badges never gets one. Ranges over every non-empty kind,
+/// Net included. The assumption is the state the kernel maintains:
+/// only Endpoint and Net caps are ever badged (roots are installed
+/// with badge 0, and `derive` is the only other source).
 #[kani::proof]
 fn derive_never_rebadges() {
+    let kind = match kani::any::<u8>() % 7 {
+        0 => ObjectKind::Endpoint,
+        1 => ObjectKind::Notification,
+        2 => ObjectKind::Untyped,
+        3 => ObjectKind::Frame,
+        4 => ObjectKind::Net,
+        5 => ObjectKind::Socket,
+        _ => ObjectKind::EventLog,
+    };
     let mut parent = arbitrary_non_empty_parent();
+    parent.kind = kind;
     parent.badge = kani::any();
+    kani::assume(parent.badge == 0 || matches!(kind, ObjectKind::Endpoint | ObjectKind::Net));
     let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
     let rights: u8 = kani::any();
     let badge: u32 = kani::any();

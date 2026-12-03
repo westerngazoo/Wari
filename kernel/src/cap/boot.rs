@@ -28,8 +28,10 @@
 //! |---------|-------------------------------------|
 //! | 0       | the kernel's own CSpace: the root cap of every boot-time object (never runs) |
 //! | 1       | Tier-2 UART driver                  |
-//! | 2       | Tier-1 hello app                    |
-//! | 3..15   | unused (Phase 2+ multi-tenancy)     |
+//! | 2, 3    | Tier-1 hello A and B                |
+//! | 4       | Tier-2 net driver                   |
+//! | 5..13   | runtime-loaded tenants (`modreg`)   |
+//! | 14, 15  | socket-leak probes A and B          |
 //!
 //! ## Who derives from whom (ADR-006 step 2)
 //!
@@ -44,14 +46,22 @@
 //! Phase 1b uses simple slot numbers; PR 3's syscall surface
 //! references slots by their raw `u8` index.
 //!
+//! - **Kernel (proc_id=0)**: the authorities — slot 0 UART endpoint,
+//!   1 exit endpoint, 2 Net, 3 demo IPC endpoint, 4 NIC notification,
+//!   5 EventLog. Every cap below is derived from one of them.
 //! - **Tier-2 UART driver (proc_id=1)**:
 //!   - slot 0: `Endpoint` cap to `uart_ipc_ep`, rights = `READ`
 //!     (the driver receives sends on this endpoint)
-//! - **Tier-1 hello (proc_id=2)**:
+//! - **Tier-2 net driver (proc_id=4)**: slot 0 `Net` READ|WRITE, slot 1
+//!   NIC `Notification` READ|WRITE.
+//! - **Tier-1 tenants**:
 //!   - slot 0: `Endpoint` cap to `uart_ipc_ep`, rights = `WRITE`
 //!     (the app sends bytes; corresponds to `caps.stdout`)
 //!   - slot 1: `Endpoint` cap to `kernel_exit_ep`, rights = `WRITE`
 //!     (the app sends to exit; corresponds to `caps.exit`)
+//!   - baked tenants also: slot 2 `Net` READ|WRITE badged with the
+//!     proc id; hello A/B slot 3 the demo IPC endpoint READ|WRITE.
+//!   - guards (dynamic, `EVENTLOG` granted): slot 4 `EventLog` READ.
 
 #![allow(dead_code)]
 #![allow(clippy::doc_lazy_continuation)]
@@ -331,9 +341,13 @@ pub fn init_root_caps() -> Result<(), KernelError> {
 ///   stdout + exit, plus an `EventLog` READ cap iff `granted` contains
 ///   `EVENTLOG` — each a counted child of a kernel authority. No
 ///   authority outside `granted` is present.
-/// - Errors: `InvalidArgument` if `proc_id` is out of range, boot
-///   cap-init has not run, or the CSpace is still linked to another
-///   one (`reset_isolated`, INV-33).
+/// - Errors: `InvalidArgument` if `proc_id` is out of range or is the
+///   kernel's own (0), boot cap-init has not run, or the CSpace is
+///   still linked to another one (`reset_isolated`, INV-33). A grant
+///   failing midway leaves the CSpace holding the grants made so far,
+///   linked to proc 0, so that proc id cannot be reset until a
+///   revoke-based teardown exists; no path reaches that today (every
+///   grant's preconditions hold once `init_root_caps` has run).
 /// - Panics: never.
 pub fn install_tier1_grants(proc_id: u8, granted: GrantSpec) -> Result<(), KernelError> {
     if (proc_id as usize) >= MAX_PROCS || proc_id == PROC_ID_KERNEL {

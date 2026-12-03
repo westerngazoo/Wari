@@ -211,12 +211,14 @@ something is `init_root_caps` in `kernel/src/cap/boot.rs:140`, called
 once from `kmain` after the trap vector is installed and before any
 signed WASM module loads.
 
-Root caps are special: they have no parent. The helper that installs
-them (`install_root_cap`, `boot.rs:380`) sets `parent = CapId::ROOT`,
-`generation = 0`, `badge = 0` — a cap at the top of a derivation tree,
-issued by the kernel itself, answerable to no parent cap. These are the
-only capabilities in the system not derived from another. Every other
-cap traces, through its parent chain, back to one of these boot mints.
+Root caps are special: they have no parent. Since ADR-006 step 2 they all
+live in one place, the kernel's own CSpace (proc 0, which never runs):
+`install_authority` in `cap/boot.rs` sets `parent = CapId::ROOT` and
+`badge = 0` — a cap at the top of a derivation tree, issued by the
+kernel itself, answerable to no parent cap. These are the only
+capabilities in the system not derived from another. Every cap a module
+holds is minted from one of them by `cap::boot::grant`, so it traces,
+through its parent chain, back to one of these boot mints.
 That is INV-11 in practice: every reachable capability originates in a
 kernel-authorized root.
 
@@ -382,7 +384,8 @@ memory the tenant cannot write.
 > and that a Tier-1 process cannot hold a `Net` cap. *The current code
 > does not honor that.* `init_root_caps` installs a `Net`
 > (`READ`+`WRITE`) cap into both Tier-1 hello CSpaces at `SLOT_NET`
-> (`boot.rs:229`–`230`, via `install_tier1_net_cap` at `boot.rs:356`),
+> (`cap::boot::grant` from the kernel's Net authority, badged with the
+> tenant's proc id since ADR-006 step 2),
 > so the tenant can call `net_socket_create`. This was added with the
 > Phase-1c socket demo (PR Net-6b) and is a knowing simplification —
 > every demo tenant gets the same Net cap rather than a
