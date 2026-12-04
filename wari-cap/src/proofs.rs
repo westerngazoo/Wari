@@ -70,6 +70,17 @@ fn arbitrary_non_empty_parent() -> Cap {
     }
 }
 
+/// An arbitrary `CapId` inside `CapId::new`'s documented precondition
+/// (`proc_id < MAX_PROCS`; every `u8` slot is in range). Without the
+/// bound Kani picks (255, 255, u16::MAX), which encodes `CapId::ROOT`
+/// and trips the constructor's collision `debug_assert!` — a state no
+/// real cap can reach.
+fn arbitrary_cap_id() -> CapId {
+    let proc_id: u8 = kani::any();
+    kani::assume((proc_id as usize) < MAX_PROCS);
+    CapId::new(proc_id, kani::any(), kani::any())
+}
+
 // ─────────────────────────────────────────────────────────────────
 // INV-10: Capability Monotonicity
 // ─────────────────────────────────────────────────────────────────
@@ -85,7 +96,7 @@ fn arbitrary_non_empty_parent() -> Cap {
 #[kani::proof]
 fn derive_preserves_rights_monotonicity() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
     let badge: u32 = kani::any();
 
@@ -104,7 +115,7 @@ fn derive_preserves_rights_monotonicity() {
 #[kani::proof]
 fn derive_rejects_rights_amplification() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
     kani::assume(requested_rights & !CAP_RIGHTS_PHASE_1B_MASK == 0);
     // The interesting case: child requests at least one bit the
@@ -125,7 +136,7 @@ fn derive_rejects_rights_amplification() {
 #[kani::proof]
 fn derive_rejects_reserved_rights_bits() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
     // The interesting case: at least one reserved bit (4..=7) is set.
     kani::assume(requested_rights & !CAP_RIGHTS_PHASE_1B_MASK != 0);
@@ -144,7 +155,7 @@ fn derive_rejects_reserved_rights_bits() {
 #[kani::proof]
 fn derive_preserves_kind_and_pool_index() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
 
     if let Ok(child) = Cap::derive(&parent, parent_id, requested_rights, kani::any()) {
@@ -160,7 +171,7 @@ fn derive_preserves_kind_and_pool_index() {
 #[kani::proof]
 fn derive_records_parent_id() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
 
     if let Ok(child) = Cap::derive(&parent, parent_id, requested_rights, kani::any()) {
@@ -177,7 +188,7 @@ fn derive_records_parent_id() {
 #[kani::proof]
 fn derive_rejects_empty_parent() {
     let parent = Cap::empty();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let result = Cap::derive(&parent, parent_id, kani::any(), kani::any());
     assert!(result.is_err());
 }
@@ -192,6 +203,39 @@ fn derive_rejects_empty_parent() {
 #[kani::proof]
 fn cap_size_is_16_bytes() {
     assert!(core::mem::size_of::<Cap>() == 16);
+}
+
+/// **INV-15** (badges): a child of a badged parent carries the
+/// parent's badge whatever badge was requested; a kind that does not
+/// carry badges never gets one. Ranges over every non-empty kind,
+/// Net included. The assumption is the state the kernel maintains:
+/// only Endpoint and Net caps are ever badged (roots are installed
+/// with badge 0, and `derive` is the only other source).
+#[kani::proof]
+fn derive_never_rebadges() {
+    let kind = match kani::any::<u8>() % 7 {
+        0 => ObjectKind::Endpoint,
+        1 => ObjectKind::Notification,
+        2 => ObjectKind::Untyped,
+        3 => ObjectKind::Frame,
+        4 => ObjectKind::Net,
+        5 => ObjectKind::Socket,
+        _ => ObjectKind::EventLog,
+    };
+    let mut parent = arbitrary_non_empty_parent();
+    parent.kind = kind;
+    parent.badge = kani::any();
+    kani::assume(parent.badge == 0 || matches!(kind, ObjectKind::Endpoint | ObjectKind::Net));
+    let parent_id = arbitrary_cap_id();
+    let rights: u8 = kani::any();
+    let badge: u32 = kani::any();
+    if let Ok(child) = Cap::derive(&parent, parent_id, rights, badge) {
+        if parent.badge != 0 {
+            assert!(child.badge == parent.badge);
+        } else if !matches!(parent.kind, ObjectKind::Endpoint | ObjectKind::Net) {
+            assert!(child.badge == 0);
+        }
+    }
 }
 
 /// `CapId` must be exactly 4 bytes (it wraps a `u32`).
@@ -229,13 +273,32 @@ fn capid_round_trips() {
 // ADR-006: the linked derivation tree
 // ─────────────────────────────────────────────────────────────────
 //
-// Each harness builds an arbitrary tree of up to `TREE_NODES` caps —
-// node 0 a root, every later node a child of an arbitrary earlier one,
-// placed in fixed slots spread over different CSpaces and the extreme
-// proc / slot — then applies one operation to an arbitrary node and
-// checks the operation's postcondition on every node. Trees this small
-// already contain every local shape the splices distinguish: first,
-// middle and last sibling, leaf, chain, fan-out, cross-CSpace links.
+// Each harness runs every tree of `TREE_NODES` caps — node 0 a root,
+// every later node a child of an earlier one, placed in fixed slots
+// spread over different CSpaces and the extreme proc / slot — applies
+// one operation to every node in turn, and checks the operation's
+// postcondition on every node. Trees this small already contain every
+// local shape the splices distinguish: first, middle and last sibling,
+// leaf, chain, fan-out, cross-CSpace links.
+//
+// Running them needs CBMC to track the 256-entry slot arrays field by
+// field (its default stops at 64 elements):
+//
+//     cargo kani -p wari-cap -Z unstable-options \
+//         --harness proofs::<name> --exact \
+//         --cbmc-args --max-field-sensitivity-array-size 256
+//
+// About 7 minutes for insert and 28 each for revoke and delete on an
+// Apple M-series laptop.
+//
+// The shapes and targets are enumerated, not drawn with `kani::any()`.
+// The domain is the same — all 6 shapes × all 4 targets — and Kani
+// still checks every path for panics, overflow and out-of-bounds
+// access; the root's rights and badge stay symbolic, since they never
+// index the tree. Both measures are needed: with a symbolic shape, or
+// with the default field sensitivity, every link the operations follow
+// is a symbolic read of the 4 096-slot state, and CBMC did not finish
+// even the insert harness in 20 minutes (MiniSat or CaDiCaL).
 
 use crate::cspace::{CSpace, MAX_PROCS};
 use crate::objects::{Endpoint, ObjectPools};
@@ -245,29 +308,37 @@ use crate::tree::{self, Link, SlotRef};
 const TREE_NODES: usize = 4;
 const AT: [(u8, u8); TREE_NODES] = [(0, 1), (0, 2), (1, 3), ((MAX_PROCS - 1) as u8, 255)];
 
-/// An arbitrary tree: `parent[i] < i` for every node but the root.
-fn arbitrary_tree(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools) -> [usize; TREE_NODES] {
+/// Number of trees of `TREE_NODES` nodes where each node's parent is
+/// an earlier node: 1 · 2 · 3.
+const SHAPES: usize = 6;
+
+/// The parent of every node in tree number `s` (< `SHAPES`). Node 1
+/// hangs from 0; node 2 from `s % 2`; node 3 from `s / 2`. The root's
+/// entry is unused.
+fn shape(s: usize) -> [usize; TREE_NODES] {
+    [0, 0, s % 2, s / 2]
+}
+
+/// Insert the tree described by `parent` (from `shape`).
+fn build_tree(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, parent: &[usize; TREE_NODES]) {
     let ep = pools.endpoints.alloc(Endpoint::new()).unwrap();
+    let rights: u8 = kani::any();
+    kani::assume(rights & !CAP_RIGHTS_PHASE_1B_MASK == 0);
     let root = Cap {
-        badge: 0,
+        badge: kani::any(),
         parent: CapId::ROOT,
         generation: 0,
         pool_index: ep,
         kind: ObjectKind::Endpoint,
-        rights: CAP_RIGHTS_PHASE_1B_MASK,
+        rights,
     };
     insert(cs, AT[0].0, AT[0].1, root).unwrap();
-    let mut parent = [0usize; TREE_NODES];
     for i in 1..TREE_NODES {
-        let p: usize = kani::any();
-        kani::assume(p < i);
-        parent[i] = p;
-        let (pp, ps) = AT[p];
+        let (pp, ps) = AT[parent[i]];
         let id = CapId::new(pp, ps, cs[pp as usize].generation(ps));
         let child = Cap::derive(&cs[pp as usize].get(ps), id, 0, 0).unwrap();
         insert(cs, AT[i].0, AT[i].1, child).unwrap();
     }
-    parent
 }
 
 fn descends_from(parent: &[usize; TREE_NODES], mut i: usize, ancestor: usize) -> bool {
@@ -310,17 +381,20 @@ fn children(cs: &[CSpace; MAX_PROCS], i: usize) -> [bool; TREE_NODES] {
 /// Insert builds exactly the tree it was given: every node is listed
 /// under its parent and nowhere else, and the root is in no list.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(8)]
 fn insert_links_each_cap_under_its_parent() {
-    let mut cs = [const { CSpace::new() }; MAX_PROCS];
-    let mut pools = ObjectPools::new();
-    let parent = arbitrary_tree(&mut cs, &mut pools);
-    for i in 0..TREE_NODES {
-        let listed = children(&cs, i);
-        for k in 1..TREE_NODES {
-            assert!(listed[k] == (parent[k] == i));
+    for s in 0..SHAPES {
+        let mut cs = [const { CSpace::new() }; MAX_PROCS];
+        let mut pools = ObjectPools::new();
+        let parent = shape(s);
+        build_tree(&mut cs, &mut pools, &parent);
+        for i in 0..TREE_NODES {
+            let listed = children(&cs, i);
+            for k in 1..TREE_NODES {
+                assert!(listed[k] == (parent[k] == i));
+            }
+            assert!(!listed[0]);
         }
-        assert!(!listed[0]);
     }
 }
 
@@ -328,26 +402,30 @@ fn insert_links_each_cap_under_its_parent() {
 /// keeps its slot and its place — and leaves no link behind.
 ///
 /// Unwind bound: revoke's walk takes up to 2·n − 1 = 7 iterations on
-/// n = 4 caps, and Kani needs one more than the iterations it unrolls.
+/// n = 4 caps, and Kani needs one more than the iterations it unrolls;
+/// the shape loop (6) fits under the same bound.
 #[kani::proof]
 #[kani::unwind(9)]
 fn revoke_empties_exactly_the_subtree() {
-    let mut cs = [const { CSpace::new() }; MAX_PROCS];
-    let mut pools = ObjectPools::new();
-    let parent = arbitrary_tree(&mut cs, &mut pools);
-    let t: usize = kani::any();
-    kani::assume(t < TREE_NODES);
-    revoke(&mut cs, &mut pools, AT[t].0, AT[t].1).unwrap();
-    for i in 0..TREE_NODES {
-        let gone = cs[AT[i].0 as usize].get(AT[i].1).is_empty();
-        assert!(gone == descends_from(&parent, i, t));
-        if gone {
-            assert!(tree::link(&cs, slot(i)) == Link::NONE);
-        } else {
-            let listed = children(&cs, i);
-            for k in 1..TREE_NODES {
-                let alive = !descends_from(&parent, k, t);
-                assert!(listed[k] == (alive && parent[k] == i));
+    for s in 0..SHAPES {
+        for t in 0..TREE_NODES {
+            let mut cs = [const { CSpace::new() }; MAX_PROCS];
+            let mut pools = ObjectPools::new();
+            let parent = shape(s);
+            build_tree(&mut cs, &mut pools, &parent);
+            revoke(&mut cs, &mut pools, AT[t].0, AT[t].1).unwrap();
+            for i in 0..TREE_NODES {
+                let gone = cs[AT[i].0 as usize].get(AT[i].1).is_empty();
+                assert!(gone == descends_from(&parent, i, t));
+                if gone {
+                    assert!(tree::link(&cs, slot(i)) == Link::NONE);
+                } else {
+                    let listed = children(&cs, i);
+                    for k in 1..TREE_NODES {
+                        let alive = !descends_from(&parent, k, t);
+                        assert!(listed[k] == (alive && parent[k] == i));
+                    }
+                }
             }
         }
     }
@@ -356,35 +434,38 @@ fn revoke_empties_exactly_the_subtree() {
 /// Delete removes one cap and hands its children to its parent (PM-88):
 /// they are listed there and name it; nothing else moves.
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(8)]
 fn delete_hands_the_children_to_the_grandparent() {
-    let mut cs = [const { CSpace::new() }; MAX_PROCS];
-    let mut pools = ObjectPools::new();
-    let parent = arbitrary_tree(&mut cs, &mut pools);
-    let d: usize = kani::any();
-    kani::assume(d < TREE_NODES);
-    let d_parent_id = cs[AT[d].0 as usize].get(AT[d].1).parent;
-    delete(&mut cs, &mut pools, AT[d].0, AT[d].1).unwrap();
-    assert!(cs[AT[d].0 as usize].get(AT[d].1).is_empty());
-    assert!(tree::link(&cs, slot(d)) == Link::NONE);
-    for k in 1..TREE_NODES {
-        if k != d && parent[k] == d {
-            assert!(cs[AT[k].0 as usize].get(AT[k].1).parent == d_parent_id);
-        }
-    }
-    for i in 0..TREE_NODES {
-        if i == d {
-            continue;
-        }
-        let listed = children(&cs, i);
-        for k in 1..TREE_NODES {
-            let new_parent = if parent[k] == d && d != 0 {
-                parent[d]
-            } else {
-                parent[k]
-            };
-            let expect = k != d && !(parent[k] == d && d == 0) && new_parent == i;
-            assert!(listed[k] == expect);
+    for s in 0..SHAPES {
+        for d in 0..TREE_NODES {
+            let mut cs = [const { CSpace::new() }; MAX_PROCS];
+            let mut pools = ObjectPools::new();
+            let parent = shape(s);
+            build_tree(&mut cs, &mut pools, &parent);
+            let d_parent_id = cs[AT[d].0 as usize].get(AT[d].1).parent;
+            delete(&mut cs, &mut pools, AT[d].0, AT[d].1).unwrap();
+            assert!(cs[AT[d].0 as usize].get(AT[d].1).is_empty());
+            assert!(tree::link(&cs, slot(d)) == Link::NONE);
+            for k in 1..TREE_NODES {
+                if k != d && parent[k] == d {
+                    assert!(cs[AT[k].0 as usize].get(AT[k].1).parent == d_parent_id);
+                }
+            }
+            for i in 0..TREE_NODES {
+                if i == d {
+                    continue;
+                }
+                let listed = children(&cs, i);
+                for k in 1..TREE_NODES {
+                    let new_parent = if parent[k] == d && d != 0 {
+                        parent[d]
+                    } else {
+                        parent[k]
+                    };
+                    let expect = k != d && !(parent[k] == d && d == 0) && new_parent == i;
+                    assert!(listed[k] == expect);
+                }
+            }
         }
     }
 }

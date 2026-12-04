@@ -31,9 +31,10 @@
 /// 4 KB page — RISC-V Sv39 leaf.
 pub const PAGE_SIZE: usize = 4096;
 
-/// Maximum number of processes. Single source of truth; referenced by
-/// the process table, IPC validators, and capability table.
-pub const MAX_PROCS: usize = 64;
+/// Maximum number of processes: re-exported from `wari-cap`, whose
+/// CSpace array it sizes, so the validators cannot accept a proc id
+/// that has no CSpace (it used to be a separate 64 against the real 16).
+pub use wari_cap::MAX_PROCS;
 
 /// Maximum number of PLIC IRQs the kernel will track.
 pub const MAX_IRQS: usize = 64;

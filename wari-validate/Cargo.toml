@@ -10,9 +10,12 @@ authors.workspace = true
 [lints]
 workspace = true
 
-# Pure logic — no dependencies. `#![cfg_attr(not(test), no_std)]` keeps it
-# no_std for the kernel build; the test profile links std so
-# `cargo test -p wari-validate` runs on host.
+# Pure logic. `#![cfg_attr(not(test), no_std)]` keeps it no_std for the
+# kernel build; the test profile links std so `cargo test -p
+# wari-validate` runs on host. `wari-cap` (pure, no_std) is here only for
+# `MAX_PROCS`: the CSpace array it sizes is the real bound on proc ids,
+# and a second copy of the number drifted (64 here vs 16 there).
 [dependencies]
+wari-cap = { path = "../wari-cap" }
 
 [dev-dependencies]

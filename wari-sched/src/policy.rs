@@ -21,7 +21,7 @@ use crate::process::ProcessState;
 ///   `kernel/src/sched/mod.rs` module docs).
 /// - Returns `None` when no `Ready` entry exists.
 /// - Only the first 256 slots are considered: `proc_id` is `u8`
-///   (`cap::MAX_PROCS` is 64 today, so the bound is theoretical, but
+///   (`cap::MAX_PROCS` is 16 today, so the bound is theoretical, but
 ///   it makes the `as u8` conversion provably lossless).
 /// - Panics: never.
 ///

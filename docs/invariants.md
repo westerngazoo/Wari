@@ -231,6 +231,23 @@ bytes to a syscall cannot smuggle a synthetic cap; the kernel only
 ever reads cap data from its own static memory, indexed by syscall
 arguments that are themselves bounds-checked.
 
+**Badges** (ADR-006 step 2). A badge is the identity the kernel stamps
+on a grant: the tenant's proc id on its Net cap. Only Endpoint and Net
+caps carry one. `Cap::derive` gives a child of a **badged** parent the
+parent's badge and ignores the requested one, so a tenant cannot mint
+a cap that claims another tenant's identity. This is seL4's rule that
+a badged capability cannot be re-badged. Host tests:
+`derive_of_a_badged_parent_keeps_its_badge` and
+`derive_net_carries_badge`. Kani: `derive_never_rebadges`, verified
+(Kani 0.68), and a mutation of the badge rule makes it fail. On QEMU, `apps/sockleak` checks that its Net badge is its proc
+id and that a child minted with another badge keeps it
+(`socket_cap_lifetime.rs`, `SOCKLEAK_BADGE_OK` in both probes).
+
+Not covered yet: the badge an IPC receiver sees is the one the *sender
+wrote into its message* (`kernel/src/ipc.rs`, `decode_msg`), not the
+one on the sender's cap. It is forgeable until the send path stamps the
+cap's badge, which is open work.
+
 **Enforcement**: Rust privacy + an internal-use convention that
 never adds a public all-fields constructor. Property-checked by
 `cap::proofs::derive_rejects_reserved_rights_bits` (PR 1) and the
@@ -805,10 +822,12 @@ exactness is an invariant rather than a cache.
     `wari_cap::revoke::reset_isolated`. That function refuses the reset
     if any of the CSpace's caps has a parent or a child in another
     CSpace. Reviewers must reject any new whole-value assignment.
-- **Kani** (`wari-cap/src/proofs.rs`), on every tree of up to four caps
-  spread over different CSpaces. The harnesses are written but **have
-  not been run yet** (the Kani toolchain is not installed on the build
-  host); until they run, they are not evidence:
+- **Kani** (`wari-cap/src/proofs.rs`), on every tree of four caps
+  (all 6 shapes, every node as the target) spread over different
+  CSpaces. Verified with Kani 0.68; they need
+  `--cbmc-args --max-field-sensitivity-array-size 256` (see the
+  harness comment) and take about 7, 28 and 28 minutes. Dropping the
+  `prev` update from `attach_first` makes the first one fail:
   - `insert_links_each_cap_under_its_parent`;
   - `revoke_empties_exactly_the_subtree`;
   - `delete_hands_the_children_to_the_grandparent`.
@@ -828,10 +847,19 @@ exactness is an invariant rather than a cache.
 **When this breaks**:
 - Code outside `wari-cap` assigns a whole `CSpace` value instead of
   calling `reset_isolated`.
-- Today every derivation stays inside one CSpace, so `reset_isolated`
-  never refuses. Once a tenant's Net cap becomes a child of a kernel-held
-  authority (ADR-006), it will refuse, and from then on a reused proc id
-  needs a revoke-based teardown (tracked with the process-exit teardown).
+- Since ADR-006 step 2, every module cap is a child of a kernel
+  authority in proc 0. So `reset_isolated` refuses any CSpace that has
+  ever held a grant, and a reused proc id needs a revoke-based teardown
+  first (tracked with the process-exit teardown). Today no proc id is
+  reused: `modreg` allocates only ids whose process-table entry is
+  empty, and nothing empties one. A reused id would make the spawn fail
+  safely with `InvalidArgument`; it would not inherit caps.
+- An `install_tier1_grants` that fails after its first grant. The
+  CSpace keeps its partial grants and stays linked to proc 0. The proc
+  id is still free in the table, and `modreg` hands out the lowest free
+  id, so every later spawn would land on it and fail. It is
+  unreachable today: once boot cap-init has run, every grant's
+  preconditions hold. The revoke-based teardown removes the case.
 - `MAX_PROCS` reaches 256. `SlotRef` packs `(proc, slot)` into 16 bits
   with `u16::MAX` as NIL, so `(255, 255)` would alias NIL. A
   compile-time assertion in `wari_cap::tree` fails first.

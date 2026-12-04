@@ -125,7 +125,7 @@ pub const fn caps_for(tier: Tier, module_id: ModuleId) -> Caps {
         // Supervisor's job), never a default. Deliberately identical
         // to Tier1Hello's boolean caps — the DIFFERENCE is that the
         // boot path additionally installs Net/IPC caps for the demo
-        // tenants and `cap::boot::install_tier1_dynamic` does not.
+        // tenants and `cap::boot::install_tier1_grants` does not.
         (Tier::One, ModuleId::Dynamic(_)) => TIER1_DEFAULT_CAPS,
         // Tier2Net has no legacy boolean caps — its authority is
         // the `ObjectKind::Net` cap installed by

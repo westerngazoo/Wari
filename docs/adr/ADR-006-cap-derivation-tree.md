@@ -178,7 +178,15 @@ Where step 1 departs from the text above:
 - **Some kernel call sites change.** The syscall signatures are unchanged, but the kernel now installs caps through `insert` and `insert_root`, so the boot helpers return `Result`.
 - **The proc-id reset is guarded.** It goes through `wari_cap::revoke::reset_isolated`, which refuses to reset a CSpace that is linked to another one.
 
-**Step 2: the semantics.** `cap_copy` makes a child of its source, tenant Net caps come from a kernel-held authority, and tenant teardown becomes a revoke.
+**Step 2: the semantics.**
+- `cap_copy` derives a child of its source, with the source's rights and badge.
+- The kernel's CSpace (proc 0, which never runs) holds the root of every boot-time object: the UART and exit endpoints, Net, the demo IPC endpoint, the NIC notification and the EventLog. One helper, `cap::boot::grant`, derives every module cap from those roots, links it in the tree and counts its reference.
+- The badge is the tenant's proc id on Net. A badged cap cannot be re-badged (INV-15).
+- This step goes further than the decision text above, which named only Net:
+  - The stdout, exit, demo IPC, notification and EventLog caps are derived the same way, by the architect's decision of 2026-12-03.
+  - The grant path now counts every reference. The old manual refcount arithmetic skipped the caps of dynamic tenants, so a few `cap_delete`s could free a shared endpoint that other tenants still used.
+- One `MAX_PROCS`: `wari-validate` re-exports the one in `wari-cap`, replacing its own 64.
+- Tenant teardown by revoke stays separate work; INV-33 records why nothing reuses a proc id today.
 
 **Step 3: the measurement.** The VF2 bench.
 

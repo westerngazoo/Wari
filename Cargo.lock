@@ -984,6 +984,9 @@ dependencies = [
 [[package]]
 name = "wari-validate"
 version = "0.0.1"
+dependencies = [
+ "wari-cap",
+]
 
 [[package]]
 name = "wari-wasi"
