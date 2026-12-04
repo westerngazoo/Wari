@@ -284,8 +284,9 @@ guarantee; the Phase 2+ SMP migration revisits this invariant.
 **Prior art**: seL4's mapping database (MDB). `cteDelete` unlinks a
 node from the depth-ordered derivation list, so its children stay
 below the grandparent and `Revoke` on any ancestor still reaches
-them. Wari keeps a parent-pointer layout and gets the same guarantee
-by re-parenting on delete.
+them. Since ADR-006 Wari keeps the tree with explicit first-child /
+sibling links (INV-33) and gets the same guarantee by splicing the
+children into the parent's list on delete.
 
 **Consequence**: a cap's parent reference is valid only as long as
 the slot it points to retains the same generation. ABA attacks
@@ -293,19 +294,22 @@ the slot it points to retains the same generation. ABA attacks
 derived from the new occupant) are structurally impossible.
 
 **Enforcement**: every slot that empties bumps its generation with
-`saturating_add` — `wari_cap::revoke::delete` (single cap: `cap_delete`,
-and the Socket-cap drop of `net_socket_close` and tenant teardown) and
-`wari_cap::revoke::clear` (the revoke cascade). `delete` re-parents the
-children before it bumps. The generation check itself is in
-`wari_cap::revoke::discover`. Host tests in `wari_cap::revoke::tests`:
+`saturating_add`, in one place — `remove` in `wari_cap::revoke`, which
+both `delete` (single cap: `cap_delete`, and the Socket-cap drop of
+`net_socket_close` and tenant teardown) and `revoke` (the cascade) go
+through. `delete` hands the children up before it bumps. The
+generation comparison is in `wari_cap::revoke::insert`: a parent
+reference must name the slot at its current generation, so a stale
+`CapId` never becomes a parent and no orphan is ever placed. Host tests
+in `wari_cap::revoke::tests`:
 `pm88_revoke_reaches_the_child_of_a_deleted_cap` (the defect),
 `delete_hands_children_to_the_grandparent`,
 `delete_keeps_a_deep_chain_reachable`,
 `deleting_a_root_makes_its_children_roots`,
 `a_reused_slot_does_not_inherit_the_old_children` (the new occupant's
 revoke takes its own child and nothing else), and
-`orphaned_child_survives_cascade` (a stale parent reference that only
-the generation comparison can reject).
+`insert_refuses_a_stale_or_dangling_parent_reference`; Kani:
+`delete_hands_the_children_to_the_grandparent`.
 
 **When this breaks**: a single slot is re-occupied 65,535 times in
 one boot. The counter then saturates and **nothing refuses** the next
@@ -326,18 +330,17 @@ CSpace with `CSpace::new()`, which resets every generation to 0
 
 > Every kernel access to a CSpace slot bounds-checks `slot <
 > CSPACE_SLOTS` before indexing. The two access paths
-> (`CSpace::lookup` and `CSpace::lookup_mut`) return `None` for
+> (`CSpace::lookup` and `CSpace::get`) take a `u8`; `lookup` returns `None` for
 > out-of-bounds; syscall trampolines map `None` to
 > `KernelError::InvalidArgument`.
 
 **Consequence**: `CSpace::slots[i]` is always sound (`i < 256`).
-No raw `slots[]` indexing exists outside `cap::cspace`.
+No raw `slots[]` indexing exists outside `wari-cap`.
 
-**Enforcement**: `cspace.rs` is the only module that directly
-indexes `CSpace.slots`; downstream consumers receive
-`Option<&Cap>` or `Option<&mut Cap>`. Currently checked at
-PR-1-test level (`cspace::tests::lookup_*`); will be Kani-proven
-once a slot-indexing fast path lands in PR 3.
+**Enforcement**: slot indices are `u8` and `CSPACE_SLOTS` is 256, so
+every index is in range by type. Since ADR-006 the slot array is
+private to `wari-cap` (INV-33); the kernel reads a slot with
+`CSpace::get(slot: u8)`. Host tests: `cspace::tests::lookup_*`.
 
 **When this breaks**: `CSPACE_SLOTS` ever increases past 256. Then
 the slot-index type widens past `u8`; ABI-breaking change requiring
@@ -768,6 +771,71 @@ the same driver through a host function.
 test that could observe two exports at once, because the structure
 makes it impossible to construct.
 
+### INV-33 · The Derivation Tree Is Written Only by `wari-cap`, and Its Links Are Exact *(Phase 2, ADR-006)*
+
+> Every CSpace slot carries, next to its cap, a first-child link and
+> next / previous sibling links (`wari_cap::tree`). Every non-root cap
+> is listed exactly once, in its parent's child list; a root and an
+> empty slot are in no list and have no links. The links change only
+> inside `wari_cap::revoke::{insert, delete, revoke}` and
+> `CSpace::insert_root`, and each of those leaves them exact.
+
+**Prior art**: the left-child right-sibling representation of a tree
+(Knuth, TAOCP vol. 1, §2.3.2); seL4's mapping database (`cteInsert`,
+`cteDelete`, `cteRevoke`), whose invariants are part of the seL4
+abstract specification (Klein et al., SOSP '09).
+
+**Consequence**: `revoke` follows the links instead of scanning every
+slot of every CSpace. It costs O(size of the subtree), and `delete`
+costs O(children). Neither depends on `MAX_PROCS` (ADR-006). The walk
+is stackless, so there is no recursion depth to bound. A link that went
+stale would send a revoke into an unrelated cap, which is why
+exactness is an invariant rather than a cache.
+
+**Enforcement**:
+- **Visibility.** `CSpace::{slots, generations, links}` are
+  `pub(crate)`. The kernel cannot write a slot except through the API
+  above: it reads with `CSpace::get` and `CSpace::generation`, and
+  every kernel install goes through `insert` / `insert_root` (mint,
+  copy, `net_socket_create`, the boot root caps). The compiler enforces
+  this, which is stronger than a proof harness over call sites.
+  - **The one gap is replacing a whole `CSpace` value.** `CSpace::new()`
+    is public, because the kernel's static needs it. The kernel's only
+    reset, of a reused proc id in `install_tier1_grants`, goes through
+    `wari_cap::revoke::reset_isolated`. That function refuses the reset
+    if any of the CSpace's caps has a parent or a child in another
+    CSpace. Reviewers must reject any new whole-value assignment.
+- **Kani** (`wari-cap/src/proofs.rs`), on every tree of up to four caps
+  spread over different CSpaces. The harnesses are written but **have
+  not been run yet** (the Kani toolchain is not installed on the build
+  host); until they run, they are not evidence:
+  - `insert_links_each_cap_under_its_parent`;
+  - `revoke_empties_exactly_the_subtree`;
+  - `delete_hands_the_children_to_the_grandparent`.
+- **Property test** `oracle::tests::linked_tree_matches_the_scan_oracle_on_random_sequences`.
+  It runs 10 000 random insert / mint / copy / delete / revoke sequences
+  through the links and through the former scan, which is kept as the
+  oracle. It requires identical slots, generations and refcounts after
+  every step, and `tree::check` (all five structural properties) holds.
+  It also asserts that the interesting shapes occur thousands of times:
+  revokes clearing three or more caps, deletes with children in another
+  CSpace, deletes of a root with children, and refused inserts.
+- **Unit tests** in `wari_cap::revoke::tests`, including:
+  - `revoke_clears_a_chain_through_every_slot`: 4 096 deep, with no
+    stack growth;
+  - `reset_isolated_refuses_a_cspace_linked_to_another`.
+
+**When this breaks**:
+- Code outside `wari-cap` assigns a whole `CSpace` value instead of
+  calling `reset_isolated`.
+- Today every derivation stays inside one CSpace, so `reset_isolated`
+  never refuses. Once a tenant's Net cap becomes a child of a kernel-held
+  authority (ADR-006), it will refuse, and from then on a reused proc id
+  needs a revoke-based teardown (tracked with the process-exit teardown).
+- `MAX_PROCS` reaches 256. `SlotRef` packs `(proc, slot)` into 16 bits
+  with `u16::MAX` as NIL, so `(255, 255)` would alias NIL. A
+  compile-time assertion in `wari_cap::tree` fails first.
+
 ### INV-24 · Wire-Format Literals Are Derived, Never Transcribed *(Phase 1c)*
 
 > Any byte sequence a driver places on a physical medium is
@@ -928,8 +996,8 @@ is INV-32.
 | `kernel/src/runtime/host_fns.rs` (`host_mmio_write8`) | `core::ptr::write_volatile` byte write to MMIO       | INV-3        | Validator-narrowed: only `is_uart_mmio_addr` addresses reach the volatile write; capability gate (`mmio_uart`) precedes |
 | `kernel/src/cap/static_caps.rs`         | `Caps` construction + `caps_for` lookup                            | INV-1        | Plain-value caps; immutable post-load on a single-hart kernel |
 | `kernel/src/cap/types.rs` (`Cap::derive`) | Pure-function rights check + kind/pool preservation                | INV-10, INV-15, INV-16 | Mint primitive; no `unsafe`; Kani-proven in `cap::proofs` |
-| `kernel/src/cap/cspace.rs` (`lookup`, `lookup_mut`)  | Bounds-checked slot access                              | INV-18       | Single point of indexed access into `CSpace.slots[]` |
-| `kernel/src/cap/cspace.rs` (`bump_generation`) | `saturating_add` on per-slot generation counter             | INV-17       | Anti-ABA; saturates at `u16::MAX` so PR 3's mint can refuse |
+| `wari-cap/src/cspace.rs` (`lookup`, `get`)  | Bounds-checked slot access                              | INV-18, INV-33 | Slot array private to `wari-cap` |
+| `wari-cap/src/revoke.rs` (`remove`) | `saturating_add` on per-slot generation counter             | INV-17       | Anti-ABA; saturates at `u16::MAX` (no refusal yet, see INV-17) |
 | `kernel/src/mmio/plic.rs` (`init`)             | `csrs sie` to enable S-mode external interrupts             | INV-7        | Privileged S-mode CSR write; matches `trap::install` pattern |
 | `kernel/src/mmio/plic.rs` (priority/enable/threshold/claim/complete) | `VolatilePtr<u32>::new` over PLIC_BASE-derived addresses | INV-3 | PLIC at fixed RV64 base 0x0c000000 |
 | `kernel/src/mmio/plic.rs` (`bind_irq_to_notification`, `notification_for_irq`, `dispatch`) | `addr_of[_mut]!(IRQ_NOTIFICATION_BINDINGS)` static-mut access | INV-1, INV-8, INV-23 | Single-hart, post-init, read-only-after-bind boot table |

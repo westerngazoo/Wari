@@ -13,8 +13,17 @@
 //! the split.
 
 use super::storage::{cspaces, object_pools};
-use super::types::ObjectKind;
+use super::types::{Cap, ObjectKind};
 use crate::error::KernelError;
+
+/// Place `cap` at `(proc_id, slot)` and link it under the cap its
+/// `parent` names (ADR-006). Contract: `wari_cap::revoke::insert`
+/// (sets the cap's generation to the slot's; `InvalidArgument`,
+/// changing nothing, on an occupied slot, an empty cap or a parent
+/// reference that names no live cap). Refcounts are the caller's.
+pub fn insert(proc_id: u8, slot: u8, cap: Cap) -> Result<(), KernelError> {
+    wari_cap::revoke::insert(cspaces(), proc_id, slot, cap)
+}
 
 /// Revoke the cap at `(proc_id, slot)` and every descendant.
 /// Contract: `wari_cap::revoke::revoke` (bounds-checked, cascades

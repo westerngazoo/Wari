@@ -224,3 +224,167 @@ fn capid_round_trips() {
     assert!(id.generation() == gen);
     assert!(!id.is_root());
 }
+
+// ─────────────────────────────────────────────────────────────────
+// ADR-006: the linked derivation tree
+// ─────────────────────────────────────────────────────────────────
+//
+// Each harness builds an arbitrary tree of up to `TREE_NODES` caps —
+// node 0 a root, every later node a child of an arbitrary earlier one,
+// placed in fixed slots spread over different CSpaces and the extreme
+// proc / slot — then applies one operation to an arbitrary node and
+// checks the operation's postcondition on every node. Trees this small
+// already contain every local shape the splices distinguish: first,
+// middle and last sibling, leaf, chain, fan-out, cross-CSpace links.
+
+use crate::cspace::{CSpace, MAX_PROCS};
+use crate::objects::{Endpoint, ObjectPools};
+use crate::revoke::{delete, insert, revoke};
+use crate::tree::{self, Link, SlotRef};
+
+const TREE_NODES: usize = 4;
+const AT: [(u8, u8); TREE_NODES] = [(0, 1), (0, 2), (1, 3), ((MAX_PROCS - 1) as u8, 255)];
+
+/// An arbitrary tree: `parent[i] < i` for every node but the root.
+fn arbitrary_tree(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools) -> [usize; TREE_NODES] {
+    let ep = pools.endpoints.alloc(Endpoint::new()).unwrap();
+    let root = Cap {
+        badge: 0,
+        parent: CapId::ROOT,
+        generation: 0,
+        pool_index: ep,
+        kind: ObjectKind::Endpoint,
+        rights: CAP_RIGHTS_PHASE_1B_MASK,
+    };
+    insert(cs, AT[0].0, AT[0].1, root).unwrap();
+    let mut parent = [0usize; TREE_NODES];
+    for i in 1..TREE_NODES {
+        let p: usize = kani::any();
+        kani::assume(p < i);
+        parent[i] = p;
+        let (pp, ps) = AT[p];
+        let id = CapId::new(pp, ps, cs[pp as usize].generation(ps));
+        let child = Cap::derive(&cs[pp as usize].get(ps), id, 0, 0).unwrap();
+        insert(cs, AT[i].0, AT[i].1, child).unwrap();
+    }
+    parent
+}
+
+fn descends_from(parent: &[usize; TREE_NODES], mut i: usize, ancestor: usize) -> bool {
+    for _ in 0..TREE_NODES {
+        if i == ancestor {
+            return true;
+        }
+        if i == 0 {
+            return false;
+        }
+        i = parent[i];
+    }
+    false
+}
+
+fn slot(i: usize) -> SlotRef {
+    SlotRef::new(AT[i].0, AT[i].1)
+}
+
+/// The child list of `i`, checked doubly linked; returns the members.
+fn children(cs: &[CSpace; MAX_PROCS], i: usize) -> [bool; TREE_NODES] {
+    let mut seen = [false; TREE_NODES];
+    let mut prev = SlotRef::NIL;
+    let mut c = tree::link(cs, slot(i)).first_child;
+    for _ in 0..TREE_NODES {
+        if c.is_nil() {
+            break;
+        }
+        assert!(tree::link(cs, c).prev == prev);
+        let k = (0..TREE_NODES).position(|k| slot(k) == c).unwrap();
+        assert!(!seen[k], "a node listed twice");
+        seen[k] = true;
+        prev = c;
+        c = tree::link(cs, c).next;
+    }
+    assert!(c.is_nil(), "a child list longer than the tree");
+    seen
+}
+
+/// Insert builds exactly the tree it was given: every node is listed
+/// under its parent and nowhere else, and the root is in no list.
+#[kani::proof]
+#[kani::unwind(5)]
+fn insert_links_each_cap_under_its_parent() {
+    let mut cs = [const { CSpace::new() }; MAX_PROCS];
+    let mut pools = ObjectPools::new();
+    let parent = arbitrary_tree(&mut cs, &mut pools);
+    for i in 0..TREE_NODES {
+        let listed = children(&cs, i);
+        for k in 1..TREE_NODES {
+            assert!(listed[k] == (parent[k] == i));
+        }
+        assert!(!listed[0]);
+    }
+}
+
+/// Revoke empties exactly the subtree of its target — every other cap
+/// keeps its slot and its place — and leaves no link behind.
+///
+/// Unwind bound: revoke's walk takes up to 2·n − 1 = 7 iterations on
+/// n = 4 caps, and Kani needs one more than the iterations it unrolls.
+#[kani::proof]
+#[kani::unwind(9)]
+fn revoke_empties_exactly_the_subtree() {
+    let mut cs = [const { CSpace::new() }; MAX_PROCS];
+    let mut pools = ObjectPools::new();
+    let parent = arbitrary_tree(&mut cs, &mut pools);
+    let t: usize = kani::any();
+    kani::assume(t < TREE_NODES);
+    revoke(&mut cs, &mut pools, AT[t].0, AT[t].1).unwrap();
+    for i in 0..TREE_NODES {
+        let gone = cs[AT[i].0 as usize].get(AT[i].1).is_empty();
+        assert!(gone == descends_from(&parent, i, t));
+        if gone {
+            assert!(tree::link(&cs, slot(i)) == Link::NONE);
+        } else {
+            let listed = children(&cs, i);
+            for k in 1..TREE_NODES {
+                let alive = !descends_from(&parent, k, t);
+                assert!(listed[k] == (alive && parent[k] == i));
+            }
+        }
+    }
+}
+
+/// Delete removes one cap and hands its children to its parent (PM-88):
+/// they are listed there and name it; nothing else moves.
+#[kani::proof]
+#[kani::unwind(5)]
+fn delete_hands_the_children_to_the_grandparent() {
+    let mut cs = [const { CSpace::new() }; MAX_PROCS];
+    let mut pools = ObjectPools::new();
+    let parent = arbitrary_tree(&mut cs, &mut pools);
+    let d: usize = kani::any();
+    kani::assume(d < TREE_NODES);
+    let d_parent_id = cs[AT[d].0 as usize].get(AT[d].1).parent;
+    delete(&mut cs, &mut pools, AT[d].0, AT[d].1).unwrap();
+    assert!(cs[AT[d].0 as usize].get(AT[d].1).is_empty());
+    assert!(tree::link(&cs, slot(d)) == Link::NONE);
+    for k in 1..TREE_NODES {
+        if k != d && parent[k] == d {
+            assert!(cs[AT[k].0 as usize].get(AT[k].1).parent == d_parent_id);
+        }
+    }
+    for i in 0..TREE_NODES {
+        if i == d {
+            continue;
+        }
+        let listed = children(&cs, i);
+        for k in 1..TREE_NODES {
+            let new_parent = if parent[k] == d && d != 0 {
+                parent[d]
+            } else {
+                parent[k]
+            };
+            let expect = k != d && !(parent[k] == d && d == 0) && new_parent == i;
+            assert!(listed[k] == expect);
+        }
+    }
+}

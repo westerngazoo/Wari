@@ -179,7 +179,7 @@ fn dispatch(proc_id: u8, sqe: &Sqe) -> i32 {
     let live = !entry.is_empty();
     let cur_gen = if live {
         let cs = cspaces();
-        cs[proc_id as usize].generations[entry.cspace_slot as usize]
+        cs[proc_id as usize].generation(entry.cspace_slot)
     } else {
         0
     };

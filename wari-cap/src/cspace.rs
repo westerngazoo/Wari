@@ -13,9 +13,10 @@
 //!   ──────  ─────────  ─────────────
 //!   0       4096       slots: [Cap; 256]
 //!   4096    512        generations: [u16; 256]
+//!   4608    1536       links: [Link; 256]   (derivation tree, ADR-006)
 //! ```
 //!
-//! Total: 4 608 bytes. Allocated in a single 8 KiB page from the
+//! Total: 6 144 bytes. Allocated in a single 8 KiB page from the
 //! kernel page allocator at process spawn (PR 2 work). The
 //! generations array is a small extension on top of the slot array;
 //! Phase 2+ may pack it into the `Cap.generation` field and free
@@ -35,15 +36,20 @@
 //!
 //! ## Invariants enforced here
 //!
-//! - **INV-18** (CSpace Slot Index Bounds): the `lookup` and
-//!   `lookup_mut` accessors are the only paths into the slot array
-//!   from outside this module. Both check `slot < CSPACE_SLOTS`
-//!   before indexing.
+//! - **INV-18** (CSpace Slot Index Bounds): slot indices are `u8`
+//!   and `CSPACE_SLOTS` is 256, so every index is in range by type.
+//! - **INV-33** (the derivation tree is written only by `wari-cap`):
+//!   `slots`, `generations` and `links` are private to this crate.
+//!   Outside it a CSpace is read with [`CSpace::get`] and
+//!   [`CSpace::generation`] and written only through
+//!   [`CSpace::insert_root`] and `wari_cap::revoke::{insert, delete,
+//!   revoke}`, which keep the links exact.
 
 #![allow(clippy::doc_lazy_continuation)]
 
 use wari_error::KernelError;
 
+use crate::tree::Link;
 use crate::types::{Cap, ObjectKind};
 
 /// Number of slots in a CSpace. Chosen so a CSpace's slot array
@@ -64,10 +70,13 @@ pub const MAX_PROCS: usize = 16;
 #[repr(C)]
 pub struct CSpace {
     /// The capability slots. Index by `u8` (slot < CSPACE_SLOTS).
-    pub slots: [Cap; CSPACE_SLOTS],
+    pub(crate) slots: [Cap; CSPACE_SLOTS],
     /// Per-slot generation counters. Bumped every time a slot
     /// transitions from occupied → empty → occupied (INV-17).
-    pub generations: [u16; CSPACE_SLOTS],
+    pub(crate) generations: [u16; CSPACE_SLOTS],
+    /// Per-slot derivation links: first child and siblings
+    /// (`crate::tree`, ADR-006). Written only by `crate::tree` (INV-33).
+    pub(crate) links: [Link; CSPACE_SLOTS],
 }
 
 impl CSpace {
@@ -81,7 +90,52 @@ impl CSpace {
         Self {
             slots: [Cap::empty(); CSPACE_SLOTS],
             generations: [0; CSPACE_SLOTS],
+            links: [Link::NONE; CSPACE_SLOTS],
         }
+    }
+
+    /// A copy of the cap in `slot` (`Cap::empty()` if unoccupied).
+    ///
+    /// ```
+    /// use wari_cap::cspace::CSpace;
+    /// assert!(CSpace::new().get(255).is_empty());
+    /// ```
+    pub fn get(&self, slot: u8) -> Cap {
+        self.slots[slot as usize]
+    }
+
+    /// Install a root cap (`parent == CapId::ROOT`: no derivation
+    /// above it, so no other CSpace is touched) into an empty slot.
+    ///
+    /// # Contract
+    ///
+    /// - **Postcondition on success**: the slot holds `cap` with its
+    ///   `generation` field set to the slot's current generation; the
+    ///   cap has no children and sits in no sibling list. The object's
+    ///   refcount is the caller's business, as for every install.
+    /// - **Errors**: `InvalidArgument`, changing nothing, if the slot
+    ///   is occupied, `cap` is empty, or `cap.parent` is not `ROOT`
+    ///   (a derived cap goes through `wari_cap::revoke::insert`, which
+    ///   links it under its parent).
+    /// - **Panics**: never.
+    ///
+    /// ```
+    /// use wari_cap::cspace::CSpace;
+    /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+    /// let mut cs = CSpace::new();
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+    /// assert!(cs.insert_root(4, cap).is_ok());
+    /// assert!(cs.insert_root(4, cap).is_err()); // occupied
+    /// ```
+    pub fn insert_root(&mut self, slot: u8, mut cap: Cap) -> Result<(), KernelError> {
+        let s = slot as usize;
+        if cap.is_empty() || !cap.parent.is_root() || !self.slots[s].is_empty() {
+            return Err(KernelError::InvalidArgument);
+        }
+        cap.generation = self.generations[s] as u32;
+        self.slots[s] = cap;
+        Ok(())
     }
 
     /// Look up a slot by index. Returns `None` if `slot` is out of
@@ -105,17 +159,6 @@ impl CSpace {
             // Kept as a hard structural barrier so a future widening
             // of `slot` past u8 surfaces here rather than producing
             // an out-of-bounds index.
-            None
-        }
-    }
-
-    /// Mutable variant of `lookup`. Used by mint / copy / revoke /
-    /// delete (PR 3) to install or clear caps.
-    pub fn lookup_mut(&mut self, slot: u8) -> Option<&mut Cap> {
-        let s = slot as usize;
-        if s < CSPACE_SLOTS {
-            Some(&mut self.slots[s])
-        } else {
             None
         }
     }
@@ -155,25 +198,6 @@ impl CSpace {
     pub fn generation(&self, slot: u8) -> u16 {
         let s = slot as usize;
         if s < CSPACE_SLOTS {
-            self.generations[s]
-        } else {
-            0
-        }
-    }
-
-    /// Bump the generation counter for a slot. Called by the mint /
-    /// delete / revoke paths (PR 3) every time a slot transitions
-    /// from occupied → empty → occupied.
-    ///
-    /// Saturates at `u16::MAX`. If a single slot has been re-occupied
-    /// 65 535 times in one boot, callers that depend on generation
-    /// freshness must treat the saturated value as "may be aliased".
-    /// No mint path refuses a saturated slot today (INV-17, "When this
-    /// breaks").
-    pub fn bump_generation(&mut self, slot: u8) -> u16 {
-        let s = slot as usize;
-        if s < CSPACE_SLOTS {
-            self.generations[s] = self.generations[s].saturating_add(1);
             self.generations[s]
         } else {
             0
@@ -231,8 +255,7 @@ mod tests {
 
     #[test]
     fn cspace_total_size_fits_two_pages() {
-        // 4096 (slots) + 512 (generations) = 4608 bytes. Allocated
-        // from an 8 KiB page in PR 2.
+        // 4096 (slots) + 512 (generations) + 1536 (links) = 6144.
         assert!(core::mem::size_of::<CSpace>() <= 8192);
     }
 
@@ -255,7 +278,7 @@ mod tests {
         }
     }
 
-    // ---- lookup / lookup_mut ----
+    // ---- lookup / get / insert_root ----
 
     #[test]
     fn lookup_empty_slot_returns_empty_cap() {
@@ -272,13 +295,6 @@ mod tests {
         let looked_up = cs.lookup(42).unwrap();
         assert_eq!(looked_up.kind, ObjectKind::Endpoint);
         assert_eq!(looked_up.pool_index, 5);
-    }
-
-    #[test]
-    fn lookup_mut_allows_writing() {
-        let mut cs = CSpace::new();
-        *cs.lookup_mut(7).unwrap() = occupied_cap(ObjectKind::Frame);
-        assert_eq!(cs.lookup(7).unwrap().kind, ObjectKind::Frame);
     }
 
     // ---- is_occupied ----
@@ -305,36 +321,6 @@ mod tests {
         for s in 0..=255u8 {
             assert_eq!(cs.generation(s), 0);
         }
-    }
-
-    #[test]
-    fn bump_generation_increments() {
-        let mut cs = CSpace::new();
-        assert_eq!(cs.bump_generation(5), 1);
-        assert_eq!(cs.bump_generation(5), 2);
-        assert_eq!(cs.bump_generation(5), 3);
-        assert_eq!(cs.generation(5), 3);
-    }
-
-    #[test]
-    fn bump_generation_isolates_slots() {
-        let mut cs = CSpace::new();
-        cs.bump_generation(1);
-        cs.bump_generation(1);
-        cs.bump_generation(2);
-        assert_eq!(cs.generation(1), 2);
-        assert_eq!(cs.generation(2), 1);
-        assert_eq!(cs.generation(3), 0);
-    }
-
-    #[test]
-    fn bump_generation_saturates_at_u16_max() {
-        let mut cs = CSpace::new();
-        cs.generations[0] = u16::MAX;
-        // saturating_add prevents wraparound; downstream mint
-        // operations check for the saturated value and refuse.
-        assert_eq!(cs.bump_generation(0), u16::MAX);
-        assert_eq!(cs.generation(0), u16::MAX);
     }
 
     // ---- find_empty ----

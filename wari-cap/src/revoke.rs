@@ -1,62 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Capability revocation cascade.
+//! The operations that change the capability derivation tree —
+//! [`insert`], [`delete`], [`revoke`] — and the object refcount
+//! primitives they drive.
 //!
 //! Revoking a cap invalidates that cap **and every descendant** of it
-//! in the derivation tree. A descendant is any cap whose `parent`
-//! chain (followed transitively) reaches the revoked cap.
+//! in the derivation tree. Every function here takes the CSpace array
+//! and object pools as `&mut` arguments instead of reaching for the
+//! kernel's statics (B-3 slice 3, `docs/kernel-host-testing-design.md`);
+//! the kernel binding (`kernel/src/cap/revoke.rs`) passes
+//! `storage::{cspaces(), object_pools()}`.
 //!
-//! Extracted from `kernel/src/cap/revoke.rs` (B-3 slice 3,
-//! `docs/kernel-host-testing-design.md`) and **parameterized**: every
-//! function here takes the CSpace array and object pools as `&mut`
-//! arguments instead of reaching for the kernel's statics. The kernel
-//! binding (`kernel/src/cap/revoke.rs`) passes
-//! `storage::{cspaces(), object_pools()}` and keeps the original
-//! signatures, so syscall call sites are unchanged — and the cascade
-//! is host-testable against synthetic CSpaces for the first time.
+//! ## The tree (ADR-006, option A)
 //!
-//! ## Algorithm
+//! A cap names its parent in `Cap::parent` (slot and generation,
+//! INV-17); `crate::tree` keeps the downward links — first child and
+//! doubly linked siblings — for every slot. With both directions
+//! explicit:
 //!
-//! **Phase A — discovery (no mutation)**:
+//! | operation | cost | how |
+//! |-----------|------|-----|
+//! | [`insert`] | O(1) | push the new cap at the head of its parent's child list |
+//! | [`delete`] | O(children) | splice the children into the parent's list in the deleted cap's place (PM-88) |
+//! | [`revoke`] | O(subtree) | stackless post-order walk over the links |
 //!
-//! 1. Initialize the revoke set R = {(target_proc, target_slot)}.
-//! 2. Repeat until no changes:
-//!    For every (proc, slot) in every CSpace, if cap is not empty
-//!    and `cap.parent` is non-ROOT and `(cap.parent.proc, .slot)` is
-//!    in R and `cap.parent.generation` matches the parent slot's
-//!    current generation (else cap is orphaned, INV-17 anti-ABA),
-//!    add (proc, slot) to R.
-//!
-//! **Phase B — clear (mutation)**:
-//!
-//! For every (proc, slot) in R: read `(kind, pool_index)`, clear the
-//! cap, bump the slot generation, then decrement that object's
-//! refcount — deallocating it when the count reaches zero.
+//! None of them depends on `MAX_PROCS` or on how many caps exist
+//! outside the subtree. The scan these replace — repeat a full pass over
+//! all `MAX_PROCS × 256` slots until no new descendant appears — cost
+//! 1.06 ms on the host for a 254-link chain and is kept, unchanged, as
+//! the test oracle (`crate::oracle`).
 //!
 //! ## Deleting one cap without breaking the tree (PM-88)
 //!
-//! The tree is a parent-pointer tree: a cap names its parent by
-//! `(proc, slot, generation)` and nothing names the children. Deleting
-//! a cap bumps its slot's generation (INV-17), so a child that still
-//! named it would match no live cap and no revoke walk would reach it
-//! again — two calls (`cap_mint`, then `cap_delete` of the parent)
-//! would put a cap out of its ancestors' reach. [`delete`] therefore
-//! re-parents the deleted cap's children onto the deleted cap's own
-//! parent first. This is the guarantee seL4's mapping database gives
-//! (`cteDelete` unlinks a node from the depth-ordered MDB list, so its
-//! children stay below the grandparent and `Revoke` on any ancestor
-//! still reaches them), kept on Wari's parent-pointer layout.
-//!
-//! ## Complexity
-//!
-//! Discovery: worst case `MAX_PROCS × CSPACE_SLOTS = 4 096` passes,
-//! each scanning the same 4 096 caps → ~16 M cap inspections.
-//! Microseconds on a modern RV64 core; revoke is not a hot path.
+//! Deleting a cap hands its children to its own parent before the slot
+//! empties, so a revoke of any ancestor still reaches them. This is the
+//! guarantee seL4's mapping database gives (`cteDelete` unlinks a node
+//! from the depth-ordered MDB list, so its children stay below the
+//! grandparent and `Revoke` on any ancestor still reaches them).
 //!
 //! ## Atomicity
 //!
-//! Phase 1b runs revoke to completion under INV-1 (single-hart
-//! kernel, interrupts masked during S-mode trap service). No other
-//! code path observes a partial revoke.
+//! Every operation runs to completion under INV-1 (single-hart kernel,
+//! interrupts masked during S-mode trap service). No other code path
+//! observes a half-spliced list.
 
 #![allow(clippy::doc_lazy_continuation)]
 
@@ -64,85 +49,195 @@ use wari_error::KernelError;
 
 use crate::cspace::{CSpace, CSPACE_SLOTS, MAX_PROCS};
 use crate::objects::ObjectPools;
-use crate::types::{Cap, CapId, ObjectKind};
-
-// ─────────────────────────────────────────────────────────────────
-// RevokeSet — fixed-size bitmap of (proc_id, slot) pairs
-// ─────────────────────────────────────────────────────────────────
-
-/// Number of `u64` words in the revoke bitmap.
-///
-/// `MAX_PROCS × CSPACE_SLOTS = 16 × 256 = 4 096` bits = 64 u64 words
-/// = 512 bytes.
-const REVOKE_BITS_WORDS: usize = (MAX_PROCS * CSPACE_SLOTS).div_ceil(64);
-
-/// Stack-allocated bitmap tracking which CSpace slots are part of
-/// the current revoke cascade.
-struct RevokeSet {
-    bits: [u64; REVOKE_BITS_WORDS],
-}
-
-impl RevokeSet {
-    const fn new() -> Self {
-        Self {
-            bits: [0; REVOKE_BITS_WORDS],
-        }
-    }
-
-    /// Bit index for `(proc_id, slot)`.
-    const fn idx(proc_id: u8, slot: u8) -> usize {
-        proc_id as usize * CSPACE_SLOTS + slot as usize
-    }
-
-    fn add(&mut self, proc_id: u8, slot: u8) {
-        let i = Self::idx(proc_id, slot);
-        self.bits[i / 64] |= 1u64 << (i % 64);
-    }
-
-    fn contains(&self, proc_id: u8, slot: u8) -> bool {
-        let i = Self::idx(proc_id, slot);
-        (self.bits[i / 64] >> (i % 64)) & 1 == 1
-    }
-}
+use crate::tree::{self, SlotRef};
+use crate::types::{Cap, ObjectKind};
 
 // ─────────────────────────────────────────────────────────────────
 // Public API
 // ─────────────────────────────────────────────────────────────────
 
+/// Install `cap` at `(proc_id, slot)` and link it into the derivation
+/// tree under the cap its `parent` names (or as a root).
+///
+/// The cap is built by the caller — with [`Cap::derive`] for a mint,
+/// by hand for a root or a Socket — and this function only places it;
+/// rights and kind rules (INV-10, INV-16) are `derive`'s.
+///
+/// # Contract
+///
+/// - **Preconditions**: none beyond the types; everything is checked.
+/// - **Postcondition on success**: the slot holds `cap` with its
+///   `generation` field set to the slot's current generation, and the
+///   cap is the first child of its parent (a root sits in no list).
+///   The object's refcount is unchanged: callers bump it with
+///   [`inc_refcount`], as before.
+/// - **Errors**: `InvalidArgument`, changing nothing, if `proc_id` is
+///   out of range, the slot is occupied, `cap` is empty, or `cap.parent`
+///   names no live cap — out of range, empty, or a slot re-occupied
+///   since the reference was taken (INV-17). A cap is never installed
+///   as an orphan.
+/// - **Panics**: never.
+///
+/// Cost: O(1).
+///
+/// # Example
+///
+/// ```
+/// use wari_cap::cspace::{CSpace, MAX_PROCS};
+/// use wari_cap::revoke::insert;
+/// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+/// let mut cs = [const { CSpace::new() }; MAX_PROCS];
+/// let root = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+///                  pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+/// insert(&mut cs, 0, 1, root).unwrap();
+/// let child = Cap::derive(&root, CapId::new(0, 1, cs[0].generation(1)), CAP_RIGHT_READ, 0).unwrap();
+/// insert(&mut cs, 0, 2, child).unwrap();
+/// // A parent reference to an empty slot is refused.
+/// let orphan = Cap::derive(&root, CapId::new(0, 9, 0), CAP_RIGHT_READ, 0).unwrap();
+/// assert!(insert(&mut cs, 0, 3, orphan).is_err());
+/// ```
+pub fn insert(
+    cs: &mut [CSpace; MAX_PROCS],
+    proc_id: u8,
+    slot: u8,
+    cap: Cap,
+) -> Result<(), KernelError> {
+    if (proc_id as usize) >= MAX_PROCS {
+        return Err(KernelError::InvalidArgument);
+    }
+    let Some(parent) = tree::slot_of(cap.parent) else {
+        return cs[proc_id as usize].insert_root(slot, cap);
+    };
+    let (pp, ps) = (parent.proc_id() as usize, parent.slot() as usize);
+    if pp >= MAX_PROCS
+        || cs[pp].slots[ps].is_empty()
+        || cs[pp].generations[ps] != cap.parent.generation()
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    let space = &mut cs[proc_id as usize];
+    if cap.is_empty() || !space.slots[slot as usize].is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let mut cap = cap;
+    cap.generation = space.generations[slot as usize] as u32;
+    space.slots[slot as usize] = cap;
+    tree::attach_first(cs, parent, SlotRef::new(proc_id, slot));
+    Ok(())
+}
+
 /// Revoke the cap at `(proc_id, slot)` and every descendant.
 ///
 /// # Contract
 ///
-/// - **Precondition**: callers bounds-check `proc_id < MAX_PROCS`
-///   and `slot < CSPACE_SLOTS` (INV-18). This function repeats the
-///   check defensively.
+/// - **Precondition**: none; bounds are checked here (INV-18).
 /// - **Postcondition on success**:
-///   - The cap at `(proc_id, slot)` and every descendant are empty.
+///   - The cap at `(proc_id, slot)` and every descendant are empty,
+///     with no links; the target is unlinked from its parent's list.
 ///   - Every cleared slot's generation counter has been bumped.
 ///   - Every kernel object whose refcount dropped to zero has been
 ///     returned to its pool — except Sockets, which are left capless
 ///     for [`take_capless_socket`] (INV-26).
 /// - **Errors**: `KernelError::InvalidArgument` if the initial slot
-///   is empty or out of range.
+///   is empty or out of range; nothing is changed. Also if the links
+///   were corrupted (a cycle, a child with no parent — INV-33 rules
+///   both out): the walk stops, leaving the target in place.
 /// - **Panics**: never.
+///
+/// Cost: O(size of the subtree), with no stack: the walk descends
+/// along first-child links and clears each leaf it reaches, so every
+/// cap is entered once and cleared once (at most two steps per cap).
 pub fn revoke(
     cs: &mut [CSpace; MAX_PROCS],
     pools: &mut ObjectPools,
     proc_id: u8,
     slot: u8,
 ) -> Result<(), KernelError> {
-    if (proc_id as usize) >= MAX_PROCS || (slot as usize) >= CSPACE_SLOTS {
+    if (proc_id as usize) >= MAX_PROCS || cs[proc_id as usize].slots[slot as usize].is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    if cs[proc_id as usize].slots[slot as usize].is_empty() {
+    let target = SlotRef::new(proc_id, slot);
+    let mut cur = target;
+    // A well-formed walk takes at most 2·n − 1 steps for n caps. The
+    // bound only matters if the tree were corrupted into a cycle: then
+    // the walk stops instead of hanging the hart with interrupts masked.
+    let mut reached_target_as_leaf = false;
+    for _ in 0..MAX_WALK_STEPS {
+        let first = tree::link(cs, cur).first_child;
+        if !first.is_nil() {
+            cur = first;
+            continue;
+        }
+        if cur == target {
+            reached_target_as_leaf = true;
+            break;
+        }
+        // `cur` is a leaf strictly below `target`, so it has a parent;
+        // `None` would mean a corrupted tree: stop rather than guess.
+        let Some(up) = tree::parent_of(cs, cur) else {
+            break;
+        };
+        tree::detach(cs, cur);
+        remove(cs, pools, cur);
+        cur = up;
+    }
+    if !reached_target_as_leaf {
+        // Only a corrupted tree gets here. Keep the target (and what is
+        // left below it) linked rather than strand its children.
         return Err(KernelError::InvalidArgument);
     }
+    tree::detach(cs, target);
+    remove(cs, pools, target);
+    Ok(())
+}
 
-    let mut set = RevokeSet::new();
-    set.add(proc_id, slot);
-    discover(cs, &mut set);
-    clear(cs, pools, &set);
+/// Upper bound on `revoke`'s walk: two steps per cap that can exist.
+const MAX_WALK_STEPS: usize = 2 * MAX_PROCS * CSPACE_SLOTS;
 
+/// Clear the whole CSpace of `proc_id` for a new occupant of that proc
+/// id, **only if** none of its caps is linked to another CSpace — no
+/// parent outside it and no child outside it. Then no link anywhere
+/// names one of its slots, and replacing it cannot leave a dangling
+/// link (INV-33).
+///
+/// # Contract
+///
+/// - **Postcondition on success**: the CSpace equals `CSpace::new()`
+///   (every slot empty, every generation 0, no links). Object refcounts
+///   are not touched — the same as the plain reset this replaces;
+///   tenant teardown is separate work.
+/// - **Errors**: `InvalidArgument`, changing nothing, if `proc_id` is
+///   out of range or any of its caps has a parent or a child in another
+///   CSpace.
+/// - **Panics**: never.
+///
+/// Cost: O(256 + children of its caps).
+///
+/// ```
+/// use wari_cap::cspace::{CSpace, MAX_PROCS};
+/// use wari_cap::revoke::reset_isolated;
+/// let mut cs = [const { CSpace::new() }; MAX_PROCS];
+/// assert!(reset_isolated(&mut cs, 3).is_ok());
+/// assert!(reset_isolated(&mut cs, MAX_PROCS as u8).is_err());
+/// ```
+pub fn reset_isolated(cs: &mut [CSpace; MAX_PROCS], proc_id: u8) -> Result<(), KernelError> {
+    if (proc_id as usize) >= MAX_PROCS {
+        return Err(KernelError::InvalidArgument);
+    }
+    for slot in 0..CSPACE_SLOTS {
+        let me = SlotRef::new(proc_id, slot as u8);
+        if tree::parent_of(cs, me).is_some_and(|p| p.proc_id() != proc_id) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let mut c = tree::link(cs, me).first_child;
+        while !c.is_nil() {
+            if c.proc_id() != proc_id {
+                return Err(KernelError::InvalidArgument);
+            }
+            c = tree::link(cs, c).next;
+        }
+    }
+    cs[proc_id as usize] = CSpace::new();
     Ok(())
 }
 
@@ -155,10 +250,11 @@ pub fn revoke(
 /// - **Precondition**: none beyond the types; bounds are checked here
 ///   (INV-18).
 /// - **Postcondition on success**:
-///   - Every cap whose parent was this cap (at this slot's current
-///     generation) now names this cap's parent instead — `CapId::ROOT`
-///     if this cap was a root, in which case the children become roots.
-///   - The slot is empty and its generation bumped (INV-17).
+///   - Every child of this cap now names this cap's parent and sits in
+///     that parent's child list where this cap was — or is a root, if
+///     this cap was a root.
+///   - The slot is empty, without links, and its generation bumped
+///     (INV-17).
 ///   - The object's refcount is decremented, freeing it at zero
 ///     (Sockets excepted, INV-26 — see [`dec_refcount`]).
 ///   - Returns the deleted cap's kind, so the caller can run the
@@ -167,7 +263,7 @@ pub fn revoke(
 ///   range or empty; nothing is changed.
 /// - **Panics**: never.
 ///
-/// Cost: one pass over every slot of every CSpace (4 096 caps).
+/// Cost: O(number of children).
 ///
 /// # Example
 ///
@@ -191,27 +287,27 @@ pub fn delete(
     if (proc_id as usize) >= MAX_PROCS {
         return Err(KernelError::InvalidArgument);
     }
-    let victim = cs[proc_id as usize].slots[slot as usize];
-    if victim.is_empty() {
+    let kind = cs[proc_id as usize].slots[slot as usize].kind;
+    if matches!(kind, ObjectKind::Empty) {
         return Err(KernelError::InvalidArgument);
     }
-    let me = CapId::new(
-        proc_id,
-        slot,
-        cs[proc_id as usize].generations[slot as usize],
-    );
-    for space in cs.iter_mut() {
-        for cap in space.slots.iter_mut() {
-            if !cap.is_empty() && cap.parent == me {
-                cap.parent = victim.parent;
-            }
-        }
-    }
-    let space = &mut cs[proc_id as usize];
-    space.slots[slot as usize] = Cap::empty();
-    space.generations[slot as usize] = space.generations[slot as usize].saturating_add(1);
+    let node = SlotRef::new(proc_id, slot);
+    tree::hand_children_up(cs, node);
+    remove(cs, pools, node);
+    Ok(kind)
+}
+
+/// Empty one occupied slot that is already out of the tree — no
+/// children, in no sibling list: clear it, bump its generation, drop
+/// the object reference.
+fn remove(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, node: SlotRef) {
+    let space = &mut cs[node.proc_id() as usize];
+    let s = node.slot() as usize;
+    let victim = space.slots[s];
+    space.slots[s] = Cap::empty();
+    space.links[s] = tree::Link::NONE;
+    space.generations[s] = space.generations[s].saturating_add(1);
     dec_refcount(pools, victim.kind, victim.pool_index);
-    Ok(victim.kind)
 }
 
 /// Decrement a kernel object's refcount, deallocating if zero. Used
@@ -356,87 +452,13 @@ pub fn inc_refcount(pools: &mut ObjectPools, kind: ObjectKind, pool_index: u16) 
 }
 
 // ─────────────────────────────────────────────────────────────────
-// Phase A: discovery
-// ─────────────────────────────────────────────────────────────────
-
-// NOTE on loop bounds: proc/slot indices iterate as `usize` and are
-// cast to `u8` per-element. `CSPACE_SLOTS` is 256 — exactly the u8
-// value space — so `0..CSPACE_SLOTS as u8` would truncate 256 to 0
-// and never iterate. That exact bug shipped in the pre-extraction
-// kernel version of this file and made the whole cascade a no-op;
-// the regression tests below pin the corrected behavior.
-
-fn discover(cs: &[CSpace; MAX_PROCS], set: &mut RevokeSet) {
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for proc_idx in 0..MAX_PROCS {
-            for slot_idx in 0..CSPACE_SLOTS {
-                let (p, s) = (proc_idx as u8, slot_idx as u8);
-                if set.contains(p, s) {
-                    continue;
-                }
-                let cap = &cs[proc_idx].slots[slot_idx];
-                if cap.is_empty() {
-                    continue;
-                }
-                if cap.parent.is_root() {
-                    continue;
-                }
-                let p_proc = cap.parent.proc_id();
-                let p_slot = cap.parent.slot();
-                let p_gen = cap.parent.generation();
-                if !set.contains(p_proc, p_slot) {
-                    continue;
-                }
-                // INV-17 anti-ABA: the parent slot's current
-                // generation must match the generation recorded in
-                // this cap's parent reference. Otherwise the reference
-                // names an earlier occupant of that slot and the cap
-                // is NOT a descendant of the current target. Since
-                // PM-88 `delete` re-parents before it bumps, so this
-                // is defence in depth: a well-formed tree holds no
-                // such stale reference.
-                if cs[p_proc as usize].generations[p_slot as usize] != p_gen {
-                    continue;
-                }
-                set.add(p, s);
-                changed = true;
-            }
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────
-// Phase B: clear
-// ─────────────────────────────────────────────────────────────────
-
-fn clear(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, set: &RevokeSet) {
-    for (proc_idx, cspace) in cs.iter_mut().enumerate() {
-        for slot_idx in 0..CSPACE_SLOTS {
-            if !set.contains(proc_idx as u8, slot_idx as u8) {
-                continue;
-            }
-            let slot = &mut cspace.slots[slot_idx];
-            if slot.is_empty() {
-                continue;
-            }
-            let (kind, pool_index) = (slot.kind, slot.pool_index);
-            *slot = Cap::empty();
-            let g = &mut cspace.generations[slot_idx];
-            *g = g.saturating_add(1);
-            dec_refcount(pools, kind, pool_index);
-        }
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cspace::CSPACE_SLOTS;
     use crate::objects::{Endpoint, Socket};
     use crate::types::{CapId, CAP_RIGHT_GRANT, CAP_RIGHT_READ, CAP_RIGHT_WRITE};
 
@@ -457,14 +479,15 @@ mod tests {
     ) -> u16 {
         let ep_idx = pools.endpoints.alloc(Endpoint::new()).unwrap();
         inc_refcount(pools, ObjectKind::Endpoint, ep_idx);
-        cs[proc_id as usize].slots[slot as usize] = Cap {
+        let root = Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: cs[proc_id as usize].generations[slot as usize] as u32,
+            generation: 0,
             pool_index: ep_idx,
             kind: ObjectKind::Endpoint,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT,
         };
+        insert(cs, proc_id, slot, root).unwrap();
         ep_idx
     }
 
@@ -483,50 +506,13 @@ mod tests {
         let parent_id = CapId::new(pp, ps, p_gen);
         let child_cap = Cap::derive(&parent_cap, parent_id, CAP_RIGHT_READ, 0).unwrap();
         inc_refcount(pools, child_cap.kind, child_cap.pool_index);
-        cs[child.0 as usize].slots[child.1 as usize] = child_cap;
+        insert(cs, child.0, child.1, child_cap).unwrap();
     }
 
-    // ---- RevokeSet (moved from the kernel; the starts-empty scan
-    // now actually iterates all 4 096 bits — see the loop-bounds
-    // NOTE above) ----
-
-    #[test]
-    fn revoke_set_starts_empty() {
-        let s = RevokeSet::new();
-        for p in 0..MAX_PROCS {
-            for s_idx in 0..CSPACE_SLOTS {
-                assert!(!s.contains(p as u8, s_idx as u8));
-            }
+    fn well_formed(cs: &[CSpace; MAX_PROCS]) {
+        if let Err(e) = crate::tree::check(cs) {
+            panic!("tree broken: {e}");
         }
-    }
-
-    #[test]
-    fn revoke_set_add_and_contains() {
-        let mut s = RevokeSet::new();
-        s.add(2, 5);
-        assert!(s.contains(2, 5));
-        assert!(!s.contains(2, 6));
-        assert!(!s.contains(3, 5));
-    }
-
-    #[test]
-    fn revoke_set_handles_extremes() {
-        let mut s = RevokeSet::new();
-        s.add(0, 0);
-        s.add((MAX_PROCS - 1) as u8, (CSPACE_SLOTS - 1) as u8);
-        assert!(s.contains(0, 0));
-        assert!(s.contains((MAX_PROCS - 1) as u8, (CSPACE_SLOTS - 1) as u8));
-    }
-
-    #[test]
-    fn revoke_set_bit_isolation() {
-        let mut s = RevokeSet::new();
-        s.add(7, 100);
-        // Adjacent bits in same word stay clear.
-        assert!(!s.contains(7, 99));
-        assert!(!s.contains(7, 101));
-        // Different proc, same slot stays clear.
-        assert!(!s.contains(8, 100));
     }
 
     // ---- the cascade itself (new — first host coverage ever) ----
@@ -587,7 +573,7 @@ mod tests {
         let (mut cs, mut pools) = fresh();
         let ep_idx = install_root_ep(&mut cs, &mut pools, 0, 1);
         // Second root cap in another proc, same endpoint.
-        cs[1].slots[1] = Cap {
+        let second = Cap {
             badge: 0,
             parent: CapId::ROOT,
             generation: 0,
@@ -595,6 +581,7 @@ mod tests {
             kind: ObjectKind::Endpoint,
             rights: CAP_RIGHT_READ,
         };
+        insert(&mut cs, 1, 1, second).unwrap();
         inc_refcount(&mut pools, ObjectKind::Endpoint, ep_idx);
 
         revoke(&mut cs, &mut pools, 0, 1).unwrap();
@@ -605,28 +592,128 @@ mod tests {
         assert_eq!(pools.endpoints.get(ep_idx).unwrap().refcount, 1);
     }
 
+    /// INV-17 anti-ABA at the only place a stale parent reference can
+    /// still enter: a `CapId` taken before its slot was emptied and
+    /// re-occupied. `insert` refuses it, so no orphan is ever placed
+    /// and no revoke has to tell one apart.
     #[test]
-    fn orphaned_child_survives_cascade() {
-        // INV-17 anti-ABA: a child whose recorded parent generation
-        // no longer matches the parent slot's current generation is
-        // orphaned — NOT a descendant of the current occupant — and
-        // must not be swept.
+    fn insert_refuses_a_stale_or_dangling_parent_reference() {
         let (mut cs, mut pools) = fresh();
-        let ep_idx = install_root_ep(&mut cs, &mut pools, 0, 1);
-        install_child(&mut cs, &mut pools, (0, 1), (1, 3));
-        // Simulate the parent slot having been freed and re-occupied
-        // since the child was minted: bump the slot generation past
-        // the one the child recorded.
-        cs[0].generations[1] = cs[0].generations[1].saturating_add(1);
-
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        let parent = cs[0].get(1);
+        let stale = CapId::new(0, 1, cs[0].generation(1));
         revoke(&mut cs, &mut pools, 0, 1).unwrap();
+        install_root_ep(&mut cs, &mut pools, 0, 1); // same slot, new occupant
+        let child = Cap::derive(&parent, stale, CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(
+            insert(&mut cs, 1, 3, child),
+            Err(KernelError::InvalidArgument)
+        );
+        // A reference to an empty slot or an impossible proc fares no better.
+        let dangling = Cap::derive(&parent, CapId::new(0, 9, 0), CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(
+            insert(&mut cs, 1, 3, dangling),
+            Err(KernelError::InvalidArgument)
+        );
+        let far = Cap::derive(
+            &parent,
+            CapId::new(MAX_PROCS as u8, 0, 0),
+            CAP_RIGHT_READ,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            insert(&mut cs, 1, 3, far),
+            Err(KernelError::InvalidArgument)
+        );
+        assert!(cs[1].get(3).is_empty(), "nothing placed");
+        well_formed(&cs);
+    }
 
-        // Target cleared; orphan untouched; object survives because
-        // the orphan still holds a reference.
-        assert!(cs[0].slots[1].is_empty());
-        assert!(!cs[1].slots[3].is_empty());
-        assert!(pools.endpoints.is_allocated(ep_idx));
-        assert_eq!(pools.endpoints.get(ep_idx).unwrap().refcount, 1);
+    #[test]
+    fn insert_refuses_occupied_slots_empty_caps_and_bad_procs() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        let root = cs[0].get(1);
+        let id = CapId::new(0, 1, cs[0].generation(1));
+        let child = Cap::derive(&root, id, CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(
+            insert(&mut cs, 0, 1, child),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            insert(&mut cs, MAX_PROCS as u8, 1, child),
+            Err(KernelError::InvalidArgument)
+        );
+        let mut empty = child;
+        empty.kind = ObjectKind::Empty;
+        assert_eq!(
+            insert(&mut cs, 0, 2, empty),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(cs[0].get(1).parent, CapId::ROOT, "occupant untouched");
+        well_formed(&cs);
+    }
+
+    /// Revoking one child takes its subtree and leaves its siblings —
+    /// before and after it in the list — linked under the parent.
+    #[test]
+    fn revoking_a_middle_sibling_keeps_the_others_linked() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        for s in [2, 3, 4] {
+            install_child(&mut cs, &mut pools, (0, 1), (0, s));
+        }
+        install_child(&mut cs, &mut pools, (0, 3), (1, 9));
+        revoke(&mut cs, &mut pools, 0, 3).unwrap();
+        assert!(cs[0].get(3).is_empty() && cs[1].get(9).is_empty());
+        assert!(!cs[0].get(2).is_empty() && !cs[0].get(4).is_empty());
+        well_formed(&cs);
+        revoke(&mut cs, &mut pools, 0, 1).unwrap();
+        assert!([2, 4].iter().all(|&s| cs[0].get(s).is_empty()));
+        well_formed(&cs);
+    }
+
+    /// Deleting a cap in the middle of a sibling list splices its
+    /// children into that exact place.
+    #[test]
+    fn delete_splices_children_between_the_siblings() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        for s in [2, 3, 4] {
+            install_child(&mut cs, &mut pools, (0, 1), (0, s));
+        }
+        install_child(&mut cs, &mut pools, (0, 3), (0, 5));
+        install_child(&mut cs, &mut pools, (0, 3), (2, 6));
+        delete(&mut cs, &mut pools, 0, 3).unwrap();
+        well_formed(&cs);
+        let root_id = CapId::new(0, 1, cs[0].generation(1));
+        assert_eq!(cs[0].get(5).parent, root_id);
+        assert_eq!(cs[2].get(6).parent, root_id);
+        revoke(&mut cs, &mut pools, 0, 1).unwrap();
+        assert!([2, 4, 5].iter().all(|&s| cs[0].get(s).is_empty()));
+        assert!(cs[2].get(6).is_empty());
+        well_formed(&cs);
+    }
+
+    /// The deepest tree a CSpace array can hold — one chain through
+    /// every slot of every CSpace — revokes completely, with no stack
+    /// growth: the walk is iterative.
+    #[test]
+    fn revoke_clears_a_chain_through_every_slot() {
+        let (mut cs, mut pools) = fresh();
+        let ep_idx = install_root_ep(&mut cs, &mut pools, 0, 0);
+        let mut prev = (0u8, 0u8);
+        for i in 1..MAX_PROCS * CSPACE_SLOTS {
+            let next = ((i / CSPACE_SLOTS) as u8, (i % CSPACE_SLOTS) as u8);
+            install_child(&mut cs, &mut pools, prev, next);
+            prev = next;
+        }
+        well_formed(&cs);
+        revoke(&mut cs, &mut pools, 0, 0).unwrap();
+        assert!(cs.iter().all(|c| (0..=255u8).all(|s| c.get(s).is_empty())));
+        assert!(!pools.endpoints.is_allocated(ep_idx));
+        well_formed(&cs);
     }
 
     /// PM-88: delete a cap in the middle of a chain, then revoke the
@@ -766,6 +853,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reset_isolated_clears_a_self_contained_cspace() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 2, 1);
+        install_child(&mut cs, &mut pools, (2, 1), (2, 5));
+        delete(&mut cs, &mut pools, 2, 5).unwrap(); // generation 1 at (2,5)
+        assert_eq!(reset_isolated(&mut cs, 2), Ok(()));
+        assert!((0..=255u8).all(|s| cs[2].get(s).is_empty() && cs[2].generation(s) == 0));
+        well_formed(&cs);
+    }
+
+    /// A CSpace linked to another one is refused, either way round:
+    /// replacing it would leave the other CSpace's links naming its
+    /// slots, and a later revoke would walk into the new occupant.
+    #[test]
+    fn reset_isolated_refuses_a_cspace_linked_to_another() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (2, 5)); // parent outside 2
+        install_root_ep(&mut cs, &mut pools, 3, 1);
+        install_child(&mut cs, &mut pools, (3, 1), (4, 7)); // child outside 3
+        assert_eq!(
+            reset_isolated(&mut cs, 2),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            reset_isolated(&mut cs, 3),
+            Err(KernelError::InvalidArgument)
+        );
+        assert!(
+            !cs[2].get(5).is_empty() && !cs[3].get(1).is_empty(),
+            "nothing changed"
+        );
+        well_formed(&cs);
+    }
+
     // ---- refcount primitives ----
 
     #[test]
@@ -845,9 +968,9 @@ mod tests {
             kind: ObjectKind::Net,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
         };
-        cs[2].slots[2] = net_cap;
+        insert(&mut cs, 2, 2, net_cap).unwrap();
         let sock_idx = socket_with_one_cap(&mut pools, 3);
-        cs[2].slots[8] = Cap {
+        let socket_cap = Cap {
             badge: 0,
             parent: CapId::new(2, 2, 0),
             generation: 0,
@@ -855,6 +978,7 @@ mod tests {
             kind: ObjectKind::Socket,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
         };
+        insert(&mut cs, 2, 8, socket_cap).unwrap();
 
         revoke(&mut cs, &mut pools, 2, 2).unwrap();
 

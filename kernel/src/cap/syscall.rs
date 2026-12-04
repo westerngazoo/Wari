@@ -43,7 +43,7 @@ use wasmi::Caller;
 
 use super::cspace::{CSPACE_SLOTS, MAX_PROCS};
 use super::reg::RegEntry;
-use super::revoke::{delete, inc_refcount, revoke, take_capless_socket};
+use super::revoke::{delete, inc_refcount, insert, revoke, take_capless_socket};
 use super::storage::{cspaces, object_pools, reg_tables};
 use super::types::{
     Cap, CapId, ObjectKind, CAP_RIGHTS_PHASE_1B_MASK, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
@@ -112,7 +112,7 @@ pub fn check_cap(
         return Err(E_PERM);
     }
     let cs = cspaces();
-    let cap = cs[proc_id as usize].slots[slot as usize];
+    let cap = cs[proc_id as usize].get(slot);
     if cap.is_empty() {
         return Err(E_PERM);
     }
@@ -159,11 +159,11 @@ pub fn cap_register_impl(proc_id: u8, cspace_slot: u32) -> i32 {
     // the `cspaces()` borrow does not overlap the `reg_tables()` borrow.
     let (kind, rights, pool_index, generation) = {
         let cs = cspaces();
-        let cap = cs[proc_id as usize].slots[cspace_slot as usize];
+        let cap = cs[proc_id as usize].get(cspace_slot);
         if cap.is_empty() {
             return E_INVAL;
         }
-        let generation = cs[proc_id as usize].generations[cspace_slot as usize];
+        let generation = cs[proc_id as usize].generation(cspace_slot);
         (cap.kind, cap.rights, cap.pool_index, generation)
     };
 
@@ -241,37 +241,29 @@ pub fn cap_mint_impl(
     // Snapshot parent + parent_id while holding the cspaces borrow.
     let (parent_cap, parent_id) = {
         let cs = cspaces();
-        let parent = cs[proc_id as usize].slots[parent_slot as usize];
+        let parent = cs[proc_id as usize].get(parent_slot);
         if parent.is_empty() {
             return E_INVAL;
         }
-        if !cs[proc_id as usize].slots[target_slot as usize].is_empty() {
+        if !cs[proc_id as usize].get(target_slot).is_empty() {
             return E_INVAL;
         }
-        let gen = cs[proc_id as usize].generations[parent_slot as usize];
+        let gen = cs[proc_id as usize].generation(parent_slot);
         let id = CapId::new(proc_id, parent_slot, gen);
         (parent, id)
     };
 
     // Pure-function derive (PR 1).
-    let mut child = match Cap::derive(&parent_cap, parent_id, rights, badge) {
+    let child = match Cap::derive(&parent_cap, parent_id, rights, badge) {
         Ok(c) => c,
         Err(crate::error::KernelError::PermissionDenied) => return E_PERM,
         Err(_) => return E_INVAL,
     };
 
-    // The child carries the target slot's current generation so any
-    // future revoke walk can detect ABA.
-    let target_gen = {
-        let cs = cspaces();
-        cs[proc_id as usize].generations[target_slot as usize]
-    };
-    child.generation = target_gen as u32;
-
-    // Install child + bump object refcount.
-    {
-        let cs = cspaces();
-        cs[proc_id as usize].slots[target_slot as usize] = child;
+    // Place the child under its parent in the derivation tree (it
+    // takes the target slot's generation there) + bump the refcount.
+    if insert(proc_id, target_slot, child).is_err() {
+        return E_INVAL;
     }
     inc_refcount(child.kind, child.pool_index);
 
@@ -297,23 +289,13 @@ pub fn cap_copy_impl(proc_id: u8, src_slot: u32, target_slot: u32) -> i32 {
     let src_slot = src_slot as u8;
     let target_slot = target_slot as u8;
 
-    let copied = {
-        let cs = cspaces();
-        let src = cs[proc_id as usize].slots[src_slot as usize];
-        if src.is_empty() {
-            return E_INVAL;
-        }
-        if !cs[proc_id as usize].slots[target_slot as usize].is_empty() {
-            return E_INVAL;
-        }
-        let target_gen = cs[proc_id as usize].generations[target_slot as usize];
-        let mut c = src;
-        // Copy is a sibling — same parent as src, same rights — but
-        // gets the target slot's generation.
-        c.generation = target_gen as u32;
-        cs[proc_id as usize].slots[target_slot as usize] = c;
-        c
-    };
+    // Copy is a sibling — same parent as src, same rights; `insert`
+    // gives it the target slot's generation and refuses an occupied
+    // target.
+    let copied = cspaces()[proc_id as usize].get(src_slot);
+    if copied.is_empty() || insert(proc_id, target_slot, copied).is_err() {
+        return E_INVAL;
+    }
     inc_refcount(copied.kind, copied.pool_index);
 
     0
@@ -339,7 +321,7 @@ pub fn cap_revoke_impl(proc_id: u8, slot: u32) -> i32 {
     // Permission check: caller must hold WRITE on the cap to revoke.
     {
         let cs = cspaces();
-        let cap = cs[proc_id as usize].slots[slot as usize];
+        let cap = cs[proc_id as usize].get(slot);
         if cap.is_empty() {
             return E_INVAL;
         }
@@ -520,7 +502,7 @@ pub fn nic_attach_queue_impl<T>(
     }
     let cap = {
         let cs = cspaces();
-        cs[proc_id as usize].slots[0]
+        cs[proc_id as usize].get(0)
     };
     if cap.is_empty() || !matches!(cap.kind, ObjectKind::Net) || cap.rights & CAP_RIGHT_WRITE == 0 {
         return E_PERM;
@@ -707,7 +689,7 @@ pub fn nic_queue_notify_impl(proc_id: u8, queue_idx: u32) -> i32 {
     }
     let cap = {
         let cs = cspaces();
-        cs[proc_id as usize].slots[0]
+        cs[proc_id as usize].get(0)
     };
     if cap.is_empty() || !matches!(cap.kind, ObjectKind::Net) || cap.rights & CAP_RIGHT_WRITE == 0 {
         return E_PERM;
@@ -767,7 +749,7 @@ pub fn nic_set_mac_impl(proc_id: u8, mac_low: u32, mac_high: u32) -> i32 {
     // Cap check: driver holds Net + WRITE at slot 0.
     let cap = {
         let cs = cspaces();
-        cs[proc_id as usize].slots[0]
+        cs[proc_id as usize].get(0)
     };
     if cap.is_empty() {
         return E_PERM;
@@ -827,7 +809,7 @@ pub fn notification_wait_impl(proc_id: u8, slot: u32) -> i32 {
     let slot = slot as u8;
     let cap = {
         let cs = cspaces();
-        cs[proc_id as usize].slots[slot as usize]
+        cs[proc_id as usize].get(slot)
     };
     if cap.is_empty() {
         return E_PERM;
@@ -869,7 +851,7 @@ pub fn notification_ack_impl(proc_id: u8, slot: u32) -> i32 {
     let slot = slot as u8;
     let cap = {
         let cs = cspaces();
-        cs[proc_id as usize].slots[slot as usize]
+        cs[proc_id as usize].get(slot)
     };
     if cap.is_empty() {
         return E_PERM;
@@ -929,7 +911,7 @@ pub fn cap_lookup_impl<T>(caller: &mut Caller<'_, T>, proc_id: u8, slot: u32, ou
 
     let (kind_disc, rights, badge) = {
         let cs = cspaces();
-        let cap = cs[proc_id as usize].slots[slot as usize];
+        let cap = cs[proc_id as usize].get(slot);
         (cap.kind as u8, cap.rights, cap.badge)
     };
 
@@ -998,7 +980,7 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
     // 1. Validate Net cap at SLOT_NET, snapshot the parent ref.
     let (net_cap, parent_id) = {
         let cs = cspaces();
-        let cap = cs[proc_id as usize].slots[SLOT_NET as usize];
+        let cap = cs[proc_id as usize].get(SLOT_NET);
         crate::kdebug!(
             net,
             "cap@SLOT_NET kind={:?} rights={:#x} empty={}",
@@ -1014,11 +996,11 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
             crate::kdebug!(net, "-> E_PERM (no WRITE)");
             return E_PERM;
         }
-        if !cs[proc_id as usize].slots[slot_for_cap as usize].is_empty() {
+        if !cs[proc_id as usize].get(slot_for_cap).is_empty() {
             crate::kdebug!(net, "-> E_PERM (target slot occupied)");
             return E_PERM;
         }
-        let gen = cs[proc_id as usize].generations[SLOT_NET as usize];
+        let gen = cs[proc_id as usize].generation(SLOT_NET);
         (cap, CapId::new(proc_id, SLOT_NET, gen))
     };
     crate::kdebug!(net, "cap check ok, calling driver...");
@@ -1061,24 +1043,27 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
         }
     };
 
-    // 4. Mint Socket cap into caller's slot_for_cap. Refcount on
-    //    the Socket pool entry is bumped by `inc_refcount` to track
-    //    that this cap exists.
-    let target_gen = {
-        let cs = cspaces();
-        cs[proc_id as usize].generations[slot_for_cap as usize] as u32
-    };
+    // 4. Mint the Socket cap into the caller's slot_for_cap, as a
+    //    child of its Net cap. Refcount on the Socket pool entry is
+    //    bumped by `inc_refcount` to track that this cap exists.
     let cap = Cap {
         badge: 0,
         parent: parent_id,
-        generation: target_gen,
+        generation: 0, // set by `insert`
         pool_index: socket_pool_idx,
         kind: ObjectKind::Socket,
         rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
     };
-    {
-        let cs = cspaces();
-        cs[proc_id as usize].slots[slot_for_cap as usize] = cap;
+    if insert(proc_id, slot_for_cap, cap).is_err() {
+        // Unreachable: step 1 checked the slot empty and the Net cap
+        // live, and in between only the Tier-2 driver ran, whose host
+        // fns act on its own proc id (INV-1, INV-14). Undo cleanly
+        // anyway rather than leak the socket.
+        let _ = object_pools().sockets.dealloc(socket_pool_idx);
+        // SAFETY: INV-1 (single hart) + INV-8 (tier2_net installed
+        // once at boot, read-only after): same as the create above.
+        let _ = unsafe { crate::runtime::tier2_net::socket_close(smoltcp_handle) };
+        return E_NOMEM;
     }
     inc_refcount(ObjectKind::Socket, socket_pool_idx);
 
@@ -1121,7 +1106,7 @@ pub fn net_socket_close_impl(proc_id: u8, slot: u32) -> i32 {
 /// Precondition: `proc_id < MAX_PROCS`.
 fn drop_socket_cap(proc_id: u8, slot: u8) -> bool {
     if !matches!(
-        cspaces()[proc_id as usize].slots[slot as usize].kind,
+        cspaces()[proc_id as usize].get(slot).kind,
         ObjectKind::Socket
     ) {
         return false;
@@ -1278,7 +1263,7 @@ pub fn net_socket_send_canned_impl(proc_id: u8, slot: u32) -> i32 {
 /// driver-side smoltcp handle from the Socket pool entry.
 fn resolve_socket_handle(proc_id: u8, slot: u8) -> Result<u32, i32> {
     let cs = cspaces();
-    let cap = cs[proc_id as usize].slots[slot as usize];
+    let cap = cs[proc_id as usize].get(slot);
     if cap.is_empty() || !matches!(cap.kind, ObjectKind::Socket) {
         return Err(E_PERM);
     }

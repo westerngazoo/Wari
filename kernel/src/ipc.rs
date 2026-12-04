@@ -101,7 +101,7 @@ fn resolve_endpoint(proc_id: u8, slot: u32, required_rights: u8) -> Result<u16, 
     }
     check_cap(proc_id, slot as u8, ObjectKind::Endpoint, required_rights)?;
     let cs = cspaces();
-    Ok(cs[proc_id as usize].slots[slot as usize].pool_index)
+    Ok(cs[proc_id as usize].get(slot as u8).pool_index)
 }
 
 /// Read the caller's 40-byte message from its own linear memory.
