@@ -70,6 +70,17 @@ fn arbitrary_non_empty_parent() -> Cap {
     }
 }
 
+/// An arbitrary `CapId` inside `CapId::new`'s documented precondition
+/// (`proc_id < MAX_PROCS`; every `u8` slot is in range). Without the
+/// bound Kani picks (255, 255, u16::MAX), which encodes `CapId::ROOT`
+/// and trips the constructor's collision `debug_assert!` — a state no
+/// real cap can reach.
+fn arbitrary_cap_id() -> CapId {
+    let proc_id: u8 = kani::any();
+    kani::assume((proc_id as usize) < MAX_PROCS);
+    CapId::new(proc_id, kani::any(), kani::any())
+}
+
 // ─────────────────────────────────────────────────────────────────
 // INV-10: Capability Monotonicity
 // ─────────────────────────────────────────────────────────────────
@@ -85,7 +96,7 @@ fn arbitrary_non_empty_parent() -> Cap {
 #[kani::proof]
 fn derive_preserves_rights_monotonicity() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
     let badge: u32 = kani::any();
 
@@ -104,7 +115,7 @@ fn derive_preserves_rights_monotonicity() {
 #[kani::proof]
 fn derive_rejects_rights_amplification() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
     kani::assume(requested_rights & !CAP_RIGHTS_PHASE_1B_MASK == 0);
     // The interesting case: child requests at least one bit the
@@ -125,7 +136,7 @@ fn derive_rejects_rights_amplification() {
 #[kani::proof]
 fn derive_rejects_reserved_rights_bits() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
     // The interesting case: at least one reserved bit (4..=7) is set.
     kani::assume(requested_rights & !CAP_RIGHTS_PHASE_1B_MASK != 0);
@@ -144,7 +155,7 @@ fn derive_rejects_reserved_rights_bits() {
 #[kani::proof]
 fn derive_preserves_kind_and_pool_index() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
 
     if let Ok(child) = Cap::derive(&parent, parent_id, requested_rights, kani::any()) {
@@ -160,7 +171,7 @@ fn derive_preserves_kind_and_pool_index() {
 #[kani::proof]
 fn derive_records_parent_id() {
     let parent = arbitrary_non_empty_parent();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let requested_rights: u8 = kani::any();
 
     if let Ok(child) = Cap::derive(&parent, parent_id, requested_rights, kani::any()) {
@@ -177,7 +188,7 @@ fn derive_records_parent_id() {
 #[kani::proof]
 fn derive_rejects_empty_parent() {
     let parent = Cap::empty();
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let result = Cap::derive(&parent, parent_id, kani::any(), kani::any());
     assert!(result.is_err());
 }
@@ -215,7 +226,7 @@ fn derive_never_rebadges() {
     parent.kind = kind;
     parent.badge = kani::any();
     kani::assume(parent.badge == 0 || matches!(kind, ObjectKind::Endpoint | ObjectKind::Net));
-    let parent_id = CapId::new(kani::any(), kani::any(), kani::any());
+    let parent_id = arbitrary_cap_id();
     let rights: u8 = kani::any();
     let badge: u32 = kani::any();
     if let Ok(child) = Cap::derive(&parent, parent_id, rights, badge) {
