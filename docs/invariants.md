@@ -238,8 +238,8 @@ parent's badge and ignores the requested one, so a tenant cannot mint
 a cap that claims another tenant's identity. This is seL4's rule that
 a badged capability cannot be re-badged. Host tests:
 `derive_of_a_badged_parent_keeps_its_badge` and
-`derive_net_carries_badge`. Kani: `derive_never_rebadges`, written but not
-run yet. On QEMU, `apps/sockleak` checks that its Net badge is its proc
+`derive_net_carries_badge`. Kani: `derive_never_rebadges`, verified
+(Kani 0.68), and a mutation of the badge rule makes it fail. On QEMU, `apps/sockleak` checks that its Net badge is its proc
 id and that a child minted with another badge keeps it
 (`socket_cap_lifetime.rs`, `SOCKLEAK_BADGE_OK` in both probes).
 
@@ -822,10 +822,12 @@ exactness is an invariant rather than a cache.
     `wari_cap::revoke::reset_isolated`. That function refuses the reset
     if any of the CSpace's caps has a parent or a child in another
     CSpace. Reviewers must reject any new whole-value assignment.
-- **Kani** (`wari-cap/src/proofs.rs`), on every tree of up to four caps
-  spread over different CSpaces. The harnesses are written but **have
-  not been run yet** (the Kani toolchain is not installed on the build
-  host); until they run, they are not evidence:
+- **Kani** (`wari-cap/src/proofs.rs`), on every tree of four caps
+  (all 6 shapes, every node as the target) spread over different
+  CSpaces. Verified with Kani 0.68; they need
+  `--cbmc-args --max-field-sensitivity-array-size 256` (see the
+  harness comment) and take about 7, 28 and 28 minutes. Dropping the
+  `prev` update from `attach_first` makes the first one fail:
   - `insert_links_each_cap_under_its_parent`;
   - `revoke_empties_exactly_the_subtree`;
   - `delete_hands_the_children_to_the_grandparent`.
