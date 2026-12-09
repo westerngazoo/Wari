@@ -292,6 +292,10 @@ pub mod net {
 
     /// Bytes of one IPC message in linear memory:
     /// `badge: u64 | words: [u64; 4]`, little-endian, packed.
+    ///
+    /// The badge is written only by the kernel: a sender may put
+    /// anything in bytes 0..8 and it is discarded; the receiver gets
+    /// the badge of the Endpoint cap the sender invoked.
     pub const IPC_MSG_BYTES: usize = 40;
 
     /// Number of payload words per message (excludes the badge).

@@ -17,7 +17,10 @@
 //!
 //! A message on the WASM side is `wari_abi::net::IPC_MSG_BYTES` (40)
 //! bytes in the caller's linear memory: `badge u64 | words [u64; 4]`,
-//! little-endian. The kernel NEVER writes another instance's linear
+//! little-endian. The badge field is kernel-written: on send, call and
+//! reply the kernel replaces it with the badge of the Endpoint cap the
+//! sender invoked (`MsgRegs::sealed`, INV-15), so a receiver can trust
+//! it to name the sender. The kernel NEVER writes another instance's linear
 //! memory from inside a host fn (that would alias the peer's `Store`
 //! while wasmi may hold it). Instead:
 //!
@@ -92,16 +95,20 @@ pub fn encode_msg(regs: &MsgRegs) -> [u8; MSG_BYTES] {
 }
 
 /// Resolve the caller's Endpoint cap at `slot`, returning the
-/// endpoint pool index. `required_rights` follows the send/recv
-/// asymmetry: WRITE to deliver into an endpoint, READ to take from
-/// it (mirrors the UART endpoint convention in `cap::boot`).
-fn resolve_endpoint(proc_id: u8, slot: u32, required_rights: u8) -> Result<u16, i32> {
+/// endpoint pool index and the cap's badge. `required_rights` follows
+/// the send/recv asymmetry: WRITE to deliver into an endpoint, READ to
+/// take from it (mirrors the UART endpoint convention in `cap::boot`).
+///
+/// The badge is what a message sent through this cap carries to its
+/// receiver (`MsgRegs::sealed`, INV-15); a receive ignores it.
+fn resolve_endpoint(proc_id: u8, slot: u32, required_rights: u8) -> Result<(u16, u32), i32> {
     if slot >= CSPACE_SLOTS as u32 {
         return Err(E_INVAL);
     }
     check_cap(proc_id, slot as u8, ObjectKind::Endpoint, required_rights)?;
     let cs = cspaces();
-    Ok(cs[proc_id as usize].get(slot as u8).pool_index)
+    let cap = cs[proc_id as usize].get(slot as u8);
+    Ok((cap.pool_index, cap.badge))
 }
 
 /// Read the caller's 40-byte message from its own linear memory.
@@ -211,12 +218,14 @@ fn do_send_like(
     msg_ptr: u32,
     op: Op,
 ) -> Result<i32, wasmi::Error> {
-    let ep_idx = match resolve_endpoint(proc_id, slot, CAP_RIGHT_WRITE) {
-        Ok(i) => i,
+    let (ep_idx, cap_badge) = match resolve_endpoint(proc_id, slot, CAP_RIGHT_WRITE) {
+        Ok(r) => r,
         Err(e) => return Ok(e),
     };
+    // The receiver sees the badge of the cap we invoked, never the
+    // bytes we wrote in its place (INV-15).
     let msg = match read_msg(caller, msg_ptr) {
-        Ok(m) => m,
+        Ok(m) => m.sealed(cap_badge),
         Err(e) => return Ok(e),
     };
     // Stash the outbound message kernel-side FIRST: whether we
@@ -276,7 +285,7 @@ pub fn ipc_recv_impl(
     msg_ptr: u32,
 ) -> Result<i32, wasmi::Error> {
     let ep_idx = match resolve_endpoint(proc_id, slot, CAP_RIGHT_READ) {
-        Ok(i) => i,
+        Ok((i, _)) => i,
         Err(e) => return Ok(e),
     };
     let pools = object_pools();
@@ -348,15 +357,19 @@ pub fn ipc_reply_impl(
     slot: u32,
     msg_ptr: u32,
 ) -> Result<i32, wasmi::Error> {
-    let ep_idx = match resolve_endpoint(proc_id, slot, CAP_RIGHT_WRITE) {
-        Ok(i) => i,
+    let (ep_idx, cap_badge) = match resolve_endpoint(proc_id, slot, CAP_RIGHT_WRITE) {
+        Ok(r) => r,
         Err(e) => return Ok(e),
     };
     let waiter = reply_waiter_on(ep_idx);
     match resolve(Op::Reply, waiter.is_some()) {
         Outcome::Rendezvous { .. } => {
+            // A reply is sealed like a send: the caller sees the
+            // badge of the replier's cap (seL4 sends none on a reply;
+            // here the reply goes through an Endpoint cap, so it
+            // carries that cap's identity, INV-15).
             let msg = match read_msg(caller, msg_ptr) {
-                Ok(m) => m,
+                Ok(m) => m.sealed(cap_badge),
                 Err(e) => return Ok(e),
             };
             let rx = match waiter {

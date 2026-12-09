@@ -60,7 +60,8 @@
 //!   - slot 1: `Endpoint` cap to `kernel_exit_ep`, rights = `WRITE`
 //!     (the app sends to exit; corresponds to `caps.exit`)
 //!   - baked tenants also: slot 2 `Net` READ|WRITE badged with the
-//!     proc id; hello A/B slot 3 the demo IPC endpoint READ|WRITE.
+//!     proc id; hello A/B slot 3 the demo IPC endpoint READ|WRITE,
+//!     badged with the proc id.
 //!   - guards (dynamic, `EVENTLOG` granted): slot 4 `EventLog` READ.
 
 #![allow(dead_code)]
@@ -302,14 +303,16 @@ pub fn init_root_caps() -> Result<(), KernelError> {
     // Baked Tier-1 tenants: stdout + exit, a Net cap badged with the
     // tenant's proc id (per-tenant identity for socket accounting),
     // and the demo IPC endpoint (hello A/B call each other through it;
-    // the probes hold it unused, as before).
+    // the probes hold it unused, as before). The IPC cap is badged with
+    // the tenant's proc id too: the receiver of a message learns who
+    // sent it from that badge (INV-15).
     let tier1_caps = caps_for(Tier::One, ModuleId::Tier1Hello);
     for pid in BAKED_TIER1_PROCS {
         install_tier1_caps(cs, pid, &tier1_caps)?;
         grant(cs, pid, SLOT_NET, AUTH_NET, RW, pid as u32)?;
     }
     for pid in [PROC_ID_TIER1_HELLO, PROC_ID_TIER1_HELLO_B] {
-        grant(cs, pid, SLOT_IPC, AUTH_IPC_DEMO_EP, RW, 0)?;
+        grant(cs, pid, SLOT_IPC, AUTH_IPC_DEMO_EP, RW, pid as u32)?;
     }
 
     // Bind the NIC IRQ. QEMU virt routes VirtIO MMIO devices to PLIC

@@ -57,6 +57,25 @@ impl MsgRegs {
         badge: 0,
         words: [0; MSG_WORDS],
     };
+
+    /// This message with its badge replaced by `cap_badge`, the badge
+    /// of the Endpoint cap the sender invoked (INV-15, seL4's badged
+    /// endpoint delivery).
+    ///
+    /// The kernel calls this on every message it takes from a sender
+    /// (send, call and reply) before anyone else can read it, so the
+    /// badge field a receiver sees is always kernel-written: whatever
+    /// the sender put there is discarded. The payload words pass
+    /// through unchanged.
+    ///
+    /// Postcondition: `result.badge == cap_badge as u64` and
+    /// `result.words == self.words`. Total; never panics.
+    pub const fn sealed(self, cap_badge: u32) -> MsgRegs {
+        MsgRegs {
+            badge: cap_badge as u64,
+            words: self.words,
+        }
+    }
 }
 
 /// Lifecycle state of a process tracked by the scheduler.
@@ -222,6 +241,26 @@ pub fn transfer_msg(sender: &MsgRegs, receiver: &mut MsgRegs) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_replaces_a_forged_badge_with_the_cap_badge() {
+        let forged = MsgRegs {
+            badge: 0xBAD0_BAD0,
+            words: [1, 2, 3, 4],
+        };
+        let sealed = forged.sealed(2);
+        assert_eq!(sealed.badge, 2);
+        assert_eq!(sealed.words, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn sealed_by_an_unbadged_cap_delivers_zero_whatever_the_sender_wrote() {
+        let forged = MsgRegs {
+            badge: u64::MAX,
+            words: [0; MSG_WORDS],
+        };
+        assert_eq!(forged.sealed(0).badge, 0);
+    }
 
     #[test]
     fn fresh_process_is_ready() {

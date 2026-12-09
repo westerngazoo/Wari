@@ -232,8 +232,8 @@ ever reads cap data from its own static memory, indexed by syscall
 arguments that are themselves bounds-checked.
 
 **Badges** (ADR-006 step 2). A badge is the identity the kernel stamps
-on a grant: the tenant's proc id on its Net cap. Only Endpoint and Net
-caps carry one. `Cap::derive` gives a child of a **badged** parent the
+on a grant: the tenant's proc id on its Net cap and on its demo IPC
+Endpoint cap. Only Endpoint and Net caps carry one. `Cap::derive` gives a child of a **badged** parent the
 parent's badge and ignores the requested one, so a tenant cannot mint
 a cap that claims another tenant's identity. This is seL4's rule that
 a badged capability cannot be re-badged. Host tests:
@@ -243,10 +243,19 @@ a badged capability cannot be re-badged. Host tests:
 id and that a child minted with another badge keeps it
 (`socket_cap_lifetime.rs`, `SOCKLEAK_BADGE_OK` in both probes).
 
-Not covered yet: the badge an IPC receiver sees is the one the *sender
-wrote into its message* (`kernel/src/ipc.rs`, `decode_msg`), not the
-one on the sender's cap. It is forgeable until the send path stamps the
-cap's badge, which is open work.
+**IPC delivery** (PM-114). The badge an IPC receiver sees is the badge
+of the Endpoint cap the sender invoked, never bytes the sender wrote:
+on send, call and reply `kernel/src/ipc.rs` passes the message through
+`MsgRegs::sealed(cap_badge)` before it is stashed or delivered, so the
+badge field of the wire format is kernel-written. This is seL4's
+badged-endpoint delivery; the one departure is that a reply also
+carries a badge (the replier's cap), because replies here go through
+an Endpoint cap rather than a one-shot reply cap. Host tests:
+`sealed_replaces_a_forged_badge_with_the_cap_badge` and
+`sealed_by_an_unbadged_cap_delivers_zero_whatever_the_sender_wrote`.
+On QEMU, both `apps/hello` instances write a bogus badge on every
+message and check that the peer's proc id arrives instead, both ways
+(`ipc_badge_forgery.rs`).
 
 **Enforcement**: Rust privacy + an internal-use convention that
 never adds a public all-fields constructor. Property-checked by
