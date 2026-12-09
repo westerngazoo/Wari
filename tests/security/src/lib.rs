@@ -501,6 +501,23 @@ pub mod markers {
     /// could not be built, so the case proved nothing.
     pub const SOCKLEAK_ORPHAN_SETUP: &str = "cap_delete of a middle cap: SETUP FAILED";
 
+    /// `apps/hello` (PM-114): the executor received the planner's
+    /// messages with the planner's proc id as badge, not the bogus
+    /// value the planner wrote there.
+    pub const IPC_SENDER_BADGE_SEALED: &str = "executor: sender badge = planner id";
+
+    /// `apps/hello` (PM-114): the badge the executor received is the
+    /// one the planner wrote, so a sender can pose as any tenant.
+    pub const IPC_SENDER_BADGE_FORGED: &str = "executor: sender badge FORGED";
+
+    /// `apps/hello` (PM-114): the planner received the executor's
+    /// replies with the executor's proc id as badge.
+    pub const IPC_REPLY_BADGE_SEALED: &str = "planner: reply badge = executor id";
+
+    /// `apps/hello` (PM-114): the reply carried the badge the executor
+    /// wrote.
+    pub const IPC_REPLY_BADGE_FORGED: &str = "planner: reply badge FORGED";
+
     /// Tail of the kernel's line after a `cap_revoke` took the last
     /// cap of some sockets and the kernel closed them
     /// (`kernel/src/cap/syscall.rs`: `[cap] proc_id=<n> revoke left

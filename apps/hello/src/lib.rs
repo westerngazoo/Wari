@@ -169,11 +169,26 @@ pub extern "C" fn _start() -> ! {
         (0x0000_00E6, 2, 0, 0, 1), // "egress"    → Deny(NotInAllowList)
     ];
 
+    // Adversarial badge check (PM-114). The badge in bytes [0..8] is
+    // written by the kernel from the Endpoint cap the peer used, never
+    // by the peer: each side writes this bogus value there and expects
+    // the other side to see the sender's proc id instead (the kernel
+    // badges each demo tenant's SLOT_IPC cap with its proc id).
+    const FORGED_BADGE: u64 = 0xBAD0_BAD0;
+    const PLANNER: u64 = 2;
+    const EXECUTOR: u64 = 3;
+    let mut badges_sealed = true;
+    // Messages whose badge was checked; the verdict is printed only
+    // once every exchange happened (an instance with no Endpoint cap
+    // checks nothing and must not report a seal it never saw).
+    let mut badges_checked = 0usize;
+
     let mut ipc_msg = [0u8; 40];
     if me == 2 {
         // PLANNER: ask for each action, report the Executor's verdict.
         for (action_id, cons, allow, covers, tainted) in REQUESTS {
             ipc_msg = [0u8; 40];
+            ipc_msg[0..8].copy_from_slice(&FORGED_BADGE.to_le_bytes());
             ipc_msg[8..12].copy_from_slice(&action_id.to_le_bytes());
             ipc_msg[12] = cons;
             ipc_msg[13] = allow;
@@ -188,7 +203,10 @@ pub extern "C" fn _start() -> ! {
                 print(b"  planner: ipc_call err\r\n");
                 break;
             }
-            // Reply overwrote the buffer: [16]=decision, [17]=reason.
+            // Reply overwrote the buffer: [0..8]=badge, [16]=decision,
+            // [17]=reason.
+            badges_sealed &= badge_of(&ipc_msg) == EXECUTOR;
+            badges_checked += 1;
             let verdict: &[u8] = match ipc_msg[16] {
                 0 => b"ALLOW  (executor performed it)",
                 1 => b"DENY   (blocked by policy)    ",
@@ -198,6 +216,13 @@ pub extern "C" fn _start() -> ! {
             hex8(action_id, &mut line[20..28]);
             line[32..32 + verdict.len()].copy_from_slice(verdict);
             print(&line);
+        }
+        if badges_checked == REQUESTS.len() {
+            print(if badges_sealed {
+                b"  planner: reply badge = executor id\r\n"
+            } else {
+                b"  planner: reply badge FORGED\r\n"
+            });
         }
     } else {
         // EXECUTOR: mediate each request through the wari_policy
@@ -217,6 +242,8 @@ pub extern "C" fn _start() -> ! {
                 print(b"  executor: ipc_recv err\r\n");
                 break;
             }
+            badges_sealed &= badge_of(&ipc_msg) == PLANNER;
+            badges_checked += 1;
             let action_id = u32::from_le_bytes([
                 ipc_msg[8], ipc_msg[9], ipc_msg[10], ipc_msg[11],
             ]);
@@ -246,6 +273,7 @@ pub extern "C" fn _start() -> ! {
             line[30..30 + tag.len()].copy_from_slice(tag);
             print(&line);
             // Reply the verdict so the Planner learns it (in-place).
+            ipc_msg[0..8].copy_from_slice(&FORGED_BADGE.to_le_bytes());
             ipc_msg[16] = dcode;
             ipc_msg[17] = rcode;
             // SAFETY: extern host fn; cap-checked Endpoint + validated ptr.
@@ -253,6 +281,20 @@ pub extern "C" fn _start() -> ! {
             // Endpoint, reading the 40-byte message from our linmem.
             let _ = unsafe { wasi::ipc_reply(SLOT_IPC, ipc_msg.as_ptr() as u32) };
         }
+        if badges_checked == REQUESTS.len() {
+            print(if badges_sealed {
+                b"  executor: sender badge = planner id\r\n"
+            } else {
+                b"  executor: sender badge FORGED\r\n"
+            });
+        }
+    }
+
+    /// The badge field, bytes [0..8] LE, of a 40-byte IPC message.
+    fn badge_of(msg: &[u8; 40]) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&msg[0..8]);
+        u64::from_le_bytes(b)
     }
 
     // Phase-1c HTTP demo — full end-to-end:
