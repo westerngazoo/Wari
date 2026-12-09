@@ -255,6 +255,10 @@ clippy:
 # chain as `build`. Deliberately NOT wired into `check` yet: whether
 # the artifact-pipeline cost belongs in the every-PR gate is
 # Gustavo's call (see the host-test gate PR discussion).
+# Run `bash scripts/build.sh qemu` once first: it stages the Tier-1
+# programs no make target builds. If the guard fires, cargo stops in
+# build.rs before linting kernel/src — judge by exit status, never by
+# a lint count. See docs/build-workflow.md, "Linting the kernel".
 clippy-kernel: sign-uart-driver sign-net-driver sign-apps
 	cd kernel && WARI_BUILD=$(NEXT_BUILD) \
 	  cargo clippy --release --features qemu,dev-keys --no-default-features -- -D warnings

@@ -165,6 +165,36 @@ embedded tag): it is in the release name and notes, in
 `build-info.txt`, and recoverable from a flashed binary via
 `strings kernel.bin | grep WARI-BUILD-TAG`.
 
+## Linting the kernel
+
+`make clippy-kernel` lints the kernel under its real riscv64 target
+(`qemu,dev-keys`), so it needs the same artifact closure as a build:
+
+```bash
+bash scripts/build.sh qemu   # once: stages build/apps/* (guard, hog, sockleak)
+make clippy-kernel           # rebuilds + signs the drivers at the next
+                             # build number, then lints with that WARI_BUILD
+```
+
+No make target builds `guard`, `hog` or `sockleak`, so on a fresh
+checkout `make clippy-kernel` alone stops at their `include_bytes!`.
+
+**A guard failure means "not linted", not "clean".** If `WARI_BUILD`
+does not match the `WARI-DRV-BUILD-TAG` in the signed net driver,
+`kernel/build.rs` stops the build script with a `stale-driver-guard`
+error before clippy looks at a single file in `kernel/src`. The output
+then carries no lint lines at all, so counting `warning:`/`error:`
+lint lines reads 0. Judge the run by its exit status, and fix the
+closure (run `scripts/build.sh`), never the guard.
+
+The VF2 feature sets have no make target. After `make clippy-kernel`
+has built the drivers at build `N` (the `WARI_BUILD=N` it echoes):
+
+```bash
+cd kernel && WARI_BUILD=N cargo clippy --release \
+  --features vf2,dev-keys --no-default-features -- -D warnings
+```
+
 ## Rules
 
 - Never run `cd kernel && cargo build` directly for deployable
