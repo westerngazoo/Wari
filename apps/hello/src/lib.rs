@@ -184,7 +184,7 @@ pub extern "C" fn _start() -> ! {
     let mut badges_checked = 0usize;
 
     let mut ipc_msg = [0u8; 40];
-    if me == 2 {
+    if me == PLANNER as i32 {
         // PLANNER: ask for each action, report the Executor's verdict.
         for (action_id, cons, allow, covers, tainted) in REQUESTS {
             ipc_msg = [0u8; 40];

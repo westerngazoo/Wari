@@ -302,10 +302,10 @@ pub fn init_root_caps() -> Result<(), KernelError> {
 
     // Baked Tier-1 tenants: stdout + exit, a Net cap badged with the
     // tenant's proc id (per-tenant identity for socket accounting),
-    // and the demo IPC endpoint (hello A/B call each other through it;
-    // the probes hold it unused, as before). The IPC cap is badged with
-    // the tenant's proc id too: the receiver of a message learns who
-    // sent it from that badge (INV-15).
+    // and, for hello A/B only, the demo IPC endpoint they call each
+    // other through. The IPC cap is badged with the tenant's proc id
+    // too: the receiver of a message learns who sent it from that
+    // badge (INV-15).
     let tier1_caps = caps_for(Tier::One, ModuleId::Tier1Hello);
     for pid in BAKED_TIER1_PROCS {
         install_tier1_caps(cs, pid, &tier1_caps)?;

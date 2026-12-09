@@ -20,9 +20,10 @@
 //! little-endian. The badge field is kernel-written: on send, call and
 //! reply the kernel replaces it with the badge of the Endpoint cap the
 //! sender invoked (`MsgRegs::sealed`, INV-15), so a receiver can trust
-//! it to name the sender. The kernel NEVER writes another instance's linear
-//! memory from inside a host fn (that would alias the peer's `Store`
-//! while wasmi may hold it). Instead:
+//! it to name the sender, given the precondition INV-15 states. The
+//! kernel NEVER writes another instance's linear memory from inside a
+//! host fn (that would alias the peer's `Store` while wasmi may hold
+//! it). Instead:
 //!
 //! - A **running** caller marshals through its own `Caller` memory.
 //! - A **blocked** peer receives kernel-side only: the rendezvous
@@ -141,8 +142,9 @@ fn write_msg(
 
 /// Block the calling process on `ep_idx` and yield to the scheduler.
 /// Records `msg_ptr` so the resume-time flush knows where to deliver
-/// an incoming message (recv/call) — harmless for send (nothing is
-/// flushed unless a message was transferred in).
+/// an incoming message (recv/call). A blocked plain send gets no
+/// message back: `deliver_and_wake(.., None, ..)` clears the record so
+/// the flush leaves its buffer untouched.
 fn block_and_yield(proc_id: u8, reason: BlockReason, ep_idx: u16, msg_ptr: u32) -> wasmi::Error {
     let table = sched::processes();
     if let Some(p) = table[proc_id as usize].as_mut() {
@@ -155,12 +157,15 @@ fn block_and_yield(proc_id: u8, reason: BlockReason, ep_idx: u16, msg_ptr: u32) 
 /// Wake a blocked peer with syscall result `rc`, transferring `msg`
 /// into its kernel-side registers first (flushed to its linear
 /// memory by the scheduler at resume). `msg = None` wakes without
-/// delivering (e.g. a sender whose message was already taken).
+/// delivering (a sender whose message was already taken) and clears
+/// `msg_buf`, so the resume-time flush does not write the sender's own
+/// sealed message back over its buffer.
 fn deliver_and_wake(peer: u8, msg: Option<&MsgRegs>, rc: i32) {
     let table = sched::processes();
     if let Some(p) = table[peer as usize].as_mut() {
-        if let Some(m) = msg {
-            transfer_msg(m, &mut p.msg_regs);
+        match msg {
+            Some(m) => transfer_msg(m, &mut p.msg_regs),
+            None => p.msg_buf = sched::process::NO_MSG_BUF,
         }
     }
     let _ = crate::runtime::tier1_pool::set_resume_value(peer, rc);

@@ -233,9 +233,12 @@ arguments that are themselves bounds-checked.
 
 **Badges** (ADR-006 step 2). A badge is the identity the kernel stamps
 on a grant: the tenant's proc id on its Net cap and on its demo IPC
-Endpoint cap. Only Endpoint and Net caps carry one. `Cap::derive` gives a child of a **badged** parent the
-parent's badge and ignores the requested one, so a tenant cannot mint
-a cap that claims another tenant's identity. This is seL4's rule that
+Endpoint cap. Only Endpoint and Net caps carry one. `Cap::derive` gives
+a child of a **badged** parent the parent's badge and ignores the
+requested one, so a tenant cannot mint a cap that claims another
+tenant's identity from a badged cap. A child of an **unbadged** parent
+takes the badge it asks for, as in seL4, so the holder of an unbadged
+Endpoint cap can choose any badge for that endpoint. This is seL4's rule that
 a badged capability cannot be re-badged. Host tests:
 `derive_of_a_badged_parent_keeps_its_badge` and
 `derive_net_carries_badge`. Kani: `derive_never_rebadges`, verified
@@ -250,7 +253,17 @@ on send, call and reply `kernel/src/ipc.rs` passes the message through
 badge field of the wire format is kernel-written. This is seL4's
 badged-endpoint delivery; the one departure is that a reply also
 carries a badge (the replier's cap), because replies here go through
-an Endpoint cap rather than a one-shot reply cap. Host tests:
+an Endpoint cap rather than a one-shot reply cap.
+
+*Precondition.* The badge names the sender only on an endpoint where
+every cap a tenant holds is badged: an unbadged cap lets its holder
+mint a child with any badge (see above). The demo IPC endpoint meets
+it. The stdout (`uart_ipc_ep`) and exit (`kernel_exit_ep`) Endpoint
+caps every Tier-1 tenant holds are still unbadged; nobody receives on
+those endpoints today, so no receiver can be misled, but badging them
+is open work.
+
+Host tests:
 `sealed_replaces_a_forged_badge_with_the_cap_badge` and
 `sealed_by_an_unbadged_cap_delivers_zero_whatever_the_sender_wrote`.
 On QEMU, both `apps/hello` instances write a bogus badge on every
