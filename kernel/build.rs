@@ -35,6 +35,7 @@ enum Platform {
 /// platform axis rather than the staleness axis.
 ///
 /// Panicking here costs one confusing build and saves a silent one.
+#[allow(clippy::panic)] // build script: a panic aborts the build, which is the point
 fn platform() -> Platform {
     let qemu = std::env::var("CARGO_FEATURE_QEMU").is_ok();
     let vf2 = std::env::var("CARGO_FEATURE_VF2").is_ok();

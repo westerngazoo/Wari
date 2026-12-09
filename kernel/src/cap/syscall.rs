@@ -559,13 +559,13 @@ pub fn nic_attach_queue_impl<T>(
     let used_size = 6usize + 8 * queue_size as usize;
     if (avail_off as usize)
         .checked_add(avail_size)
-        .map_or(true, |end| end > mem_len)
+        .is_none_or(|end| end > mem_len)
     {
         return E_INVAL;
     }
     if (used_off as usize)
         .checked_add(used_size)
-        .map_or(true, |end| end > mem_len)
+        .is_none_or(|end| end > mem_len)
     {
         return E_INVAL;
     }
@@ -965,8 +965,8 @@ pub fn cap_lookup_impl<T>(caller: &mut Caller<'_, T>, proc_id: u8, slot: u32, ou
 /// Errors:
 /// - `E_INVAL` — bad proc_id / bad slot index / unknown proto
 /// - `E_PERM`  — caller does not hold a Net cap with WRITE rights
-///               at `crate::cap::boot::SLOT_NET`, OR target slot
-///               is already occupied
+///   at `crate::cap::boot::SLOT_NET`, OR target slot
+///   is already occupied
 /// - `E_NOMEM` — Socket pool exhausted, or driver returned errno
 pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32 {
     use crate::cap::boot::SLOT_NET;

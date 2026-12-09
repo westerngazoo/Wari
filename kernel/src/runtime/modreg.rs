@@ -440,8 +440,8 @@ pub fn payload(slot: u8) -> &'static [u8] {
 /// Lowest unused proc_id in the dynamic range.
 fn alloc_proc_id() -> Result<u8, KernelError> {
     let table = sched::processes();
-    for pid in (PROC_ID_DYN_BASE as usize)..table.len() {
-        if table[pid].is_none() {
+    for (pid, slot) in table.iter().enumerate().skip(PROC_ID_DYN_BASE as usize) {
+        if slot.is_none() {
             return Ok(pid as u8);
         }
     }
