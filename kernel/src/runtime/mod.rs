@@ -183,15 +183,19 @@ pub fn run_tier2_net() -> Result<(), KernelError> {
         // their Tier-1 registration is gated (bisect found a wasmi
         // 0.32 instantiate hang when 3-arg host fns are added to
         // the Tier-1 linker — investigating in Net-6c-2).
-        // SAFETY: install just ran (line above); INV-1 single-hart.
         let create_proto = wari_driver_iface::SocketProto::Tcp as u32;
+        // SAFETY: INV-1 + INV-8 + INV-14. `install` ran just above, and
+        // boot code runs under no driver export, so this is the only
+        // live `&mut` to the net handle.
         match unsafe { tier2_net::socket_create(create_proto) } {
             Ok(handle) if handle >= 0 => {
                 let h = handle as u32;
                 kprintln!("[net] socket self-test: create=tcp -> handle={}", handle);
                 // PR Net-6c — bind to port 7000, listen.
+                // SAFETY: INV-1 + INV-8 + INV-14, as for `socket_create`.
                 let bind_rc = unsafe { tier2_net::socket_bind(h, 0, 7000) }.unwrap_or(-99);
                 let listen_rc = if bind_rc == 0 {
+                    // SAFETY: INV-1 + INV-8 + INV-14, as for `socket_create`.
                     unsafe { tier2_net::socket_listen(h, 1) }.unwrap_or(-99)
                 } else {
                     -98

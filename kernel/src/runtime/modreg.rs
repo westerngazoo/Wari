@@ -230,9 +230,9 @@ fn spawn_inner(slot: u8, requested: GrantSpec, restart_budget: u8) -> Result<u8,
     // static store, so offsets derived from it remain valid for the
     // module's whole life — the store slot is never rewritten while
     // `Live` (state machine above; enforced by the `Staged` check).
-    // SAFETY: INV-8 — shared read of a slot no writer touches while
-    // Staged→Live transition runs (single-hart, INV-1).
     let (payload_off, payload_len) = {
+        // SAFETY: INV-8 — shared read of a slot no writer touches while
+        // Staged→Live transition runs (single-hart, INV-1).
         let envelope: &[u8] = unsafe { &(&*addr_of!(STORE))[idx][..env_len] };
         let payload = match sign::verify(envelope) {
             Ok(p) => p,

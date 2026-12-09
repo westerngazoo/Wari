@@ -412,6 +412,8 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
             // a shared helper keeps smoltcp's perceived clock
             // monotonic across both kmain idle ticks and inline
             // host-fn driven polls.
+            // SAFETY: INV-1 + INV-8 + INV-14. `net_up` means `install`
+            // has run, and the idle loop runs under no driver export.
             let _ = unsafe { runtime::tier2_net::poll(runtime::tier2_net::next_tick()) };
         }
         let now = runtime::tier2_net::next_tick();

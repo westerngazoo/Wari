@@ -77,8 +77,8 @@ pub fn system_reset() -> ! {
         );
     }
     // If SBI returned (extension not implemented or refused), park.
-    // SAFETY: INV-7. wfi is permitted in S-mode.
     loop {
+        // SAFETY: INV-7. wfi is permitted in S-mode.
         unsafe {
             core::arch::asm!("wfi");
         }
