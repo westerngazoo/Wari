@@ -615,4 +615,14 @@ pub mod markers {
     /// of the kernel heap, every 10 000 IPC blocks. Followed by the
     /// block count, then `cursor=0x…`.
     pub const HEAP_REPORT: &str = "[heap] ipc blocks=";
+
+    /// `kernel/src/main.rs` (PM-115): at boot, with one block left in
+    /// the small-block pool the kernel refused to block a tenant, and
+    /// with two it accepted.
+    pub const HEAP_FULL_POOL_REFUSES: &str =
+        "[heap] self-test: a full small-block pool refuses a suspension";
+
+    /// `kernel/src/runtime/heap.rs`: a small request found the pool
+    /// full. Never expected in a test run.
+    pub const HEAP_POOL_FULL: &str = "[heap] small-block pool full";
 }

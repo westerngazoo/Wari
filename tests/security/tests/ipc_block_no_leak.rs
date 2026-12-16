@@ -25,13 +25,15 @@ const WALLCLOCK: Duration = Duration::from_secs(40);
 /// leaving out the blocks other tenants add.
 const MIN_REPORTS: usize = 12;
 
-/// The `cursor=0x…` value of each heap report, in order.
-fn cursors(text: &str) -> Vec<u64> {
+/// The `(cursor, small blocks in use)` pair of each heap report, in
+/// order.
+fn reports(text: &str) -> Vec<(u64, u64)> {
     text.lines()
         .filter(|l| l.contains(markers::HEAP_REPORT))
         .filter_map(|l| {
             let hex = l.split("cursor=0x").nth(1)?.split_whitespace().next()?;
-            u64::from_str_radix(hex, 16).ok()
+            let small = l.split("small=").nth(1)?.split('/').next()?;
+            Some((u64::from_str_radix(hex, 16).ok()?, small.parse().ok()?))
         })
         .collect()
 }
@@ -39,7 +41,7 @@ fn cursors(text: &str) -> Vec<u64> {
 #[test]
 fn ipc_blocks_leave_the_kernel_heap_flat() {
     let text = boot_kernel_capture_with_net(WALLCLOCK);
-    let reports = cursors(&text);
+    let reports = reports(&text);
     assert!(
         reports.len() >= MIN_REPORTS,
         "{} heap reports, want at least {MIN_REPORTS}: the flood did not run to the end:\n{text}",
@@ -47,8 +49,13 @@ fn ipc_blocks_leave_the_kernel_heap_flat() {
     );
     assert!(
         reports.windows(2).all(|w| w[0] == w[1]),
-        "the heap cursor moved while tenants only blocked on IPC: {reports:#x?}"
+        "the bump cursor or the pool's block count moved while tenants only blocked on IPC: {reports:?}"
     );
+    assert!(
+        text.contains(markers::HEAP_FULL_POOL_REFUSES),
+        "the boot self-test of the full-pool refusal did not pass:\n{text}"
+    );
+    assert!(!text.contains(markers::HEAP_POOL_FULL), "{text}");
     assert_eq!(
         text.matches(markers::IPCFLOOD_DONE).count(),
         2,
@@ -61,10 +68,11 @@ fn ipc_blocks_leave_the_kernel_heap_flat() {
 }
 
 #[test]
-fn cursors_reads_every_report() {
+fn reports_reads_every_line() {
     let text = "[heap] ipc blocks=10000 cursor=0x81432a40 end=0x815e1000 small=279/4096\n\
                 noise\n\
                 [heap] ipc blocks=20000 cursor=0x81432a41 end=0x815e1000 small=279/4096\n";
-    assert_eq!(cursors(text), vec![0x8143_2a40, 0x8143_2a41]);
-    assert!(cursors("[heap] ipc blocks=1 cursor=zz").is_empty());
+    assert_eq!(reports(text), vec![(0x8143_2a40, 279), (0x8143_2a41, 279)]);
+    assert!(reports("[heap] ipc blocks=1 cursor=zz small=1/2").is_empty());
+    assert!(reports("[heap] ipc blocks=1 cursor=0x10").is_empty());
 }

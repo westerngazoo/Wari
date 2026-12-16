@@ -227,15 +227,17 @@ fn do_send_like(
     msg_ptr: u32,
     op: Op,
 ) -> Result<i32, wasmi::Error> {
-    // A send or call may block, and blocking costs pool blocks: refuse
-    // before any state changes if the pool has none left (PM-115).
-    if !crate::runtime::heap::room_to_suspend() {
-        return Ok(E_NOMEM);
-    }
     let (ep_idx, cap_badge) = match resolve_endpoint(proc_id, slot, CAP_RIGHT_WRITE) {
         Ok(r) => r,
         Err(e) => return Ok(e),
     };
+    // A send or call may block, and blocking costs pool blocks: refuse
+    // before any state changes if the pool has none left (PM-115).
+    // After the cap check, so a caller without the cap learns nothing
+    // about the pool.
+    if !crate::runtime::heap::room_to_suspend() {
+        return Ok(E_NOMEM);
+    }
     // The receiver sees the badge of the cap we invoked, never the
     // bytes we wrote in its place (INV-15).
     let msg = match read_msg(caller, msg_ptr) {
@@ -300,14 +302,14 @@ pub fn ipc_recv_impl(
     slot: u32,
     msg_ptr: u32,
 ) -> Result<i32, wasmi::Error> {
-    // As in `do_send_like`: a recv may block (PM-115).
-    if !crate::runtime::heap::room_to_suspend() {
-        return Ok(E_NOMEM);
-    }
     let ep_idx = match resolve_endpoint(proc_id, slot, CAP_RIGHT_READ) {
         Ok((i, _)) => i,
         Err(e) => return Ok(e),
     };
+    // As in `do_send_like`: a recv may block (PM-115).
+    if !crate::runtime::heap::room_to_suspend() {
+        return Ok(E_NOMEM);
+    }
     let pools = object_pools();
     let peer = pools
         .endpoints

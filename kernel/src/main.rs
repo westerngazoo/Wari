@@ -359,6 +359,16 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
             );
         }
     }
+    // Full-pool path of the kernel heap (PM-115): a host fn must
+    // refuse to block a tenant when the small-block pool cannot take
+    // the suspension. No tenant can fill the pool in a test run, so
+    // the refusal is exercised here, on the real pool, at every boot.
+    if runtime::heap::self_test() {
+        kprintln!("[heap] self-test: a full small-block pool refuses a suspension");
+    } else {
+        kprintln!("[heap] self-test FAILED: full-pool refusal is broken");
+    }
+
     // IPC-flood probe (`apps/ipcflood`, PM-115): a client and a server
     // that block on IPC tens of thousands of times. The kernel heap
     // must stay flat across them (tier1_pool reports its cursor);

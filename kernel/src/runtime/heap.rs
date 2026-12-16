@@ -33,8 +33,8 @@
 //!
 //! ## Why hand-rolled vs `linked_list_allocator`
 //!
-//! The hand-rolled version is ~80 LOC with one `unsafe impl`, all
-//! reviewable in one screen. Pulling `linked_list_allocator` (or
+//! The hand-rolled version is one `unsafe impl` over two small
+//! mechanisms, reviewable in one sitting. Pulling `linked_list_allocator` (or
 //! `talc`, `buddy_system_allocator`) imports an audited dep we don't
 //! need yet — the Tier-0 trust base stays smaller. When Phase 1's
 //! requirements force a real allocator, we revisit the dep choice
@@ -65,6 +65,9 @@ static mut HEAP_END: usize = 0;
 /// [`BLOCK_BYTES`] = 512 KiB of `.bss`.
 const SMALL_WORDS: usize = 64;
 
+/// Bits per bitmap word of the pool index.
+const WORD_BITS: usize = u64::BITS as usize;
+
 /// Blocks in the small-block pool.
 const SMALL_CAPACITY: usize = SlabIndex::<SMALL_WORDS>::CAPACITY;
 
@@ -83,7 +86,7 @@ static mut SMALL_INDEX: SlabIndex<SMALL_WORDS> = SlabIndex::new();
 
 /// Address of the first pool block.
 fn small_base() -> usize {
-    addr_of!(SMALL_MEM) as usize
+    addr_of_mut!(SMALL_MEM) as usize
 }
 
 /// Pool blocks one suspension takes at its peak: the host error wasmi
@@ -98,8 +101,48 @@ const SUSPEND_BLOCKS: usize = 2;
 pub fn room_to_suspend() -> bool {
     // SAFETY: INV-1 single-hart, INV-12; a read of the count, no
     // reference to the static outlives the call.
-    let free = unsafe { (*addr_of!(SMALL_INDEX)).free_blocks() };
-    free >= SUSPEND_BLOCKS
+    unsafe { (*addr_of!(SMALL_INDEX)).has_room(SUSPEND_BLOCKS) }
+}
+
+/// Boot self-test of the full-pool path: with one block left
+/// [`room_to_suspend`] must refuse, and with two it must accept.
+///
+/// Takes every free block but one straight from the index (no memory
+/// is touched), checks both answers, and gives the blocks back. No
+/// tenant can fill the pool in a test run, so this is the only place
+/// the refusal is exercised on the real kernel state.
+///
+/// # Contract
+/// - Precondition: boot context, no tenant running.
+/// - Postcondition: the pool holds exactly the blocks it held before.
+/// - Returns `true` if both answers were right.
+pub fn self_test() -> bool {
+    let (before, _) = small_blocks_in_use();
+    // Bitmap of the blocks this test took, on the stack.
+    let mut taken = [0u64; SMALL_WORDS];
+    let mut held = 0;
+    while before + held < SMALL_CAPACITY - 1 {
+        // SAFETY: INV-1 + INV-12. Boot context, single-hart; the index
+        // is only reached through this raw pointer for the call.
+        let Some(i) = (unsafe { (*addr_of_mut!(SMALL_INDEX)).alloc() }) else {
+            break;
+        };
+        taken[i / WORD_BITS] |= 1 << (i % WORD_BITS);
+        held += 1;
+    }
+    let refused_with_one_left = !room_to_suspend();
+    let mut accepted_with_two_left = false;
+    let mut returned = 0;
+    for i in (0..SMALL_CAPACITY).filter(|i| taken[i / WORD_BITS] & (1 << (i % WORD_BITS)) != 0) {
+        // SAFETY: as above; block `i` was taken by this function.
+        let _ = unsafe { (*addr_of_mut!(SMALL_INDEX)).free(i) };
+        returned += 1;
+        if returned == 1 {
+            accepted_with_two_left = room_to_suspend();
+        }
+    }
+    let (after, _) = small_blocks_in_use();
+    refused_with_one_left && accepted_with_two_left && after == before
 }
 
 /// Small-block pool blocks currently taken, out of its capacity.
@@ -170,7 +213,16 @@ unsafe impl GlobalAlloc for BumpAllocator {
             let taken = unsafe { (*addr_of_mut!(SMALL_INDEX)).alloc() };
             return match taken {
                 Some(i) => (small_base() + i * BLOCK_BYTES) as *mut u8,
-                None => ptr::null_mut(),
+                None => {
+                    // Say so before the caller's allocation-failure
+                    // path stops the kernel; kprintln does not allocate.
+                    crate::kprintln!(
+                        "[heap] small-block pool full ({} blocks): {} B request refused",
+                        SMALL_CAPACITY,
+                        layout.size()
+                    );
+                    ptr::null_mut()
+                }
             };
         }
         // SAFETY: INV-1 + INV-12. Single-hart, post-init access to the

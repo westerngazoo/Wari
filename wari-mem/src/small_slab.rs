@@ -148,10 +148,21 @@ impl<const WORDS: usize> SlabIndex<WORDS> {
         self.in_use
     }
 
-    /// Number of blocks free: how many [`alloc`](Self::alloc) calls
-    /// will succeed before one returns `None`.
-    pub const fn free_blocks(&self) -> usize {
-        Self::CAPACITY - self.in_use
+    /// `true` if at least `blocks` blocks are free: that many
+    /// [`alloc`](Self::alloc) calls in a row will succeed.
+    ///
+    /// ```
+    /// use wari_mem::small_slab::SlabIndex;
+    /// let mut s = SlabIndex::<1>::new();
+    /// for _ in 0..62 {
+    ///     s.alloc();
+    /// }
+    /// assert!(s.has_room(2));  // exactly two left
+    /// s.alloc();
+    /// assert!(!s.has_room(2)); // one left: refused
+    /// ```
+    pub const fn has_room(&self, blocks: usize) -> bool {
+        Self::CAPACITY - self.in_use >= blocks
     }
 }
 
@@ -174,19 +185,26 @@ mod tests {
             assert_eq!(s.alloc(), Some(i));
         }
         assert_eq!(s.in_use(), Two::CAPACITY);
-        assert_eq!(s.free_blocks(), 0);
+        assert!(s.has_room(0));
+        assert!(!s.has_room(1));
         assert_eq!(s.alloc(), None);
         assert_eq!(s.in_use(), Two::CAPACITY);
     }
 
     #[test]
-    fn free_blocks_counts_down_and_back_up() {
+    fn has_room_draws_the_line_at_the_exact_count() {
         let mut s = Two::new();
-        assert_eq!(s.free_blocks(), Two::CAPACITY);
+        assert!(s.has_room(Two::CAPACITY));
+        assert!(!s.has_room(Two::CAPACITY + 1));
+        for _ in 0..Two::CAPACITY - 2 {
+            s.alloc();
+        }
+        assert!(s.has_room(2));
         let i = s.alloc().unwrap_or(usize::MAX);
-        assert_eq!(s.free_blocks(), Two::CAPACITY - 1);
+        assert!(!s.has_room(2));
+        assert!(s.has_room(1));
         assert_eq!(s.free(i), Ok(()));
-        assert_eq!(s.free_blocks(), Two::CAPACITY);
+        assert!(s.has_room(2));
     }
 
     #[test]

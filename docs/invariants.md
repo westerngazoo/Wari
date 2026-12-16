@@ -180,7 +180,21 @@ resume. R2 is read as "no allocation from the bump arena and no
 unbounded allocation in dispatch or host-fn context". R2 is not
 rewritten.
 
-**Enforcement**: `wari_mem::small_slab` host tests (bookkeeping),
+**The pool is a hard cap on every small object wasmi allocates**, not
+only on suspension boxes: a host error of any kind (including
+`proc_exit` and traps) and the small allocations of module
+instantiation come out of it too. After a full boot it holds 279 of
+4 096 blocks (measured on QEMU, constant across 120 000 IPC blocks),
+and a tenant retains at most one block while blocked. A small request
+that finds the pool full prints `[heap] small-block pool full` before
+the caller's allocation-failure path stops the kernel. Only the
+suspension paths are guarded today; whether unguarded small requests
+should fall back to the bump arena is an open decision, and the cap
+must be revisited before modules are uploaded over the network.
+
+**Enforcement**: the boot self-test `heap::self_test` (with one block
+left a suspension is refused, with two it is accepted),
+`wari_mem::small_slab` host tests (bookkeeping),
 `tests/security/tests/wasmi_block_alloc.rs` (pins wasmi's two 88-byte
 boxes per block), and `tests/security/tests/ipc_block_no_leak.rs`
 (more than 120 000 blocks at boot with a flat heap cursor). Before
