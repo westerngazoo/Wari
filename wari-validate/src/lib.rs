@@ -112,7 +112,7 @@ impl MmioWindow {
     /// - Panics: never.
     #[inline]
     pub const fn allows(&self, addr: usize, width: usize) -> bool {
-        if width == 0 || addr % width != 0 {
+        if width == 0 || !addr.is_multiple_of(width) {
             return false;
         }
         let Some(end) = addr.checked_add(width) else {

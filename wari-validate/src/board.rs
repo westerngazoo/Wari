@@ -202,6 +202,10 @@ pub const R2S: BoardDescriptor = BoardDescriptor {
 };
 
 #[cfg(test)]
+// The descriptors are consts, so every assertion here is constant by
+// design. Kept as runtime asserts (not `const { assert!(..) }`) so a
+// drifted field fails its named test instead of the whole test build.
+#[allow(clippy::assertions_on_constants)]
 mod tests {
     use super::*;
 

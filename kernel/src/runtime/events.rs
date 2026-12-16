@@ -85,7 +85,7 @@ pub fn register_waiter(proc_id: u8) -> bool {
     // boot-valid static.
     unsafe {
         let w = &mut *addr_of_mut!(RING_WAITERS);
-        if w.iter().any(|s| *s == Some(proc_id)) {
+        if w.contains(&Some(proc_id)) {
             return true;
         }
         for slot in w.iter_mut() {

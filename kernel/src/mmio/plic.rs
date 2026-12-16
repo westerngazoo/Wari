@@ -362,12 +362,15 @@ pub fn dispatch() {
         // writer of this counter.
         unsafe {
             SPURIOUS_RUN = SPURIOUS_RUN.saturating_add(1);
-            if SPURIOUS_RUN >= SPURIOUS_LIMIT {
+            // Copied out so `kprintln!` formats a local, not a
+            // reference to the `static mut`.
+            let run = SPURIOUS_RUN;
+            if run >= SPURIOUS_LIMIT {
                 asm!("csrc sie, {0}", in(reg) 1usize << 9);
                 crate::kprintln!(
                     "[plic] {} unclaimable external interrupts — masking SEIE. \
                      Check HART_CONTEXT ({}) and the enabled sources.",
-                    SPURIOUS_RUN,
+                    run,
                     HART_CONTEXT,
                 );
             }
@@ -397,7 +400,10 @@ pub fn dispatch() {
             LAST_IRQ = irq;
             LAST_IRQ_RUN = 1;
         }
-        if LAST_IRQ_RUN == SAME_IRQ_LIMIT {
+        // Copied out so `kprintln!` formats a local, not a reference
+        // to the `static mut`.
+        let run = LAST_IRQ_RUN;
+        if run == SAME_IRQ_LIMIT {
             // Priority 0 disables the source for every context.
             let prio = VolatilePtr::<u32>::new(priority_addr(irq) as *mut u32);
             prio.write(0);
@@ -406,7 +412,7 @@ pub fn dispatch() {
                 "[plic] irq {} asserted {} times without clearing — disabling it. \
                  Console reboot falls back to idle polling.",
                 irq,
-                LAST_IRQ_RUN,
+                run,
             );
             return;
         }

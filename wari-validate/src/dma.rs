@@ -358,7 +358,7 @@ pub const DWMAC_RX_BUF_ALIGN: u32 = 16;
 /// assert!(!dwmac_rx_buf_aligned(0x2_0004));
 /// ```
 pub const fn dwmac_rx_buf_aligned(off: u32) -> bool {
-    off % DWMAC_RX_BUF_ALIGN == 0
+    off.is_multiple_of(DWMAC_RX_BUF_ALIGN)
 }
 
 /// Largest transmit buffer a DWMAC4 descriptor can name: `TDES2`

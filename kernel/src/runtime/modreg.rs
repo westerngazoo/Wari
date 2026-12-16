@@ -230,9 +230,9 @@ fn spawn_inner(slot: u8, requested: GrantSpec, restart_budget: u8) -> Result<u8,
     // static store, so offsets derived from it remain valid for the
     // module's whole life — the store slot is never rewritten while
     // `Live` (state machine above; enforced by the `Staged` check).
-    // SAFETY: INV-8 — shared read of a slot no writer touches while
-    // Staged→Live transition runs (single-hart, INV-1).
     let (payload_off, payload_len) = {
+        // SAFETY: INV-8 — shared read of a slot no writer touches while
+        // Staged→Live transition runs (single-hart, INV-1).
         let envelope: &[u8] = unsafe { &(&*addr_of!(STORE))[idx][..env_len] };
         let payload = match sign::verify(envelope) {
             Ok(p) => p,
@@ -440,8 +440,8 @@ pub fn payload(slot: u8) -> &'static [u8] {
 /// Lowest unused proc_id in the dynamic range.
 fn alloc_proc_id() -> Result<u8, KernelError> {
     let table = sched::processes();
-    for pid in (PROC_ID_DYN_BASE as usize)..table.len() {
-        if table[pid].is_none() {
+    for (pid, slot) in table.iter().enumerate().skip(PROC_ID_DYN_BASE as usize) {
+        if slot.is_none() {
             return Ok(pid as u8);
         }
     }

@@ -46,6 +46,7 @@ static mut HEAP_END: usize = 0;
 
 /// Diagnostic accessor — returns (cursor, end). Used for debug
 /// kprintlns; safe under INV-1.
+#[allow(dead_code)] // no caller yet; the IPC-block heap test will use it
 pub fn diagnostic_state() -> (usize, usize) {
     // SAFETY: INV-1 single-hart, reads only.
     unsafe {
