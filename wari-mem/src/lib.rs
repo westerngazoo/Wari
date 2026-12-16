@@ -3,7 +3,8 @@
 //!
 //! This crate hosts the host-testable pure-logic core of Wari's memory
 //! subsystem: the bitmap page allocator and the Sv39 page-table data
-//! structures plus walker. Both modules are free of `unsafe`, MMIO, and
+//! structures plus walker, and the small-block pool bookkeeping behind
+//! the kernel heap (`small_slab`). All are free of `unsafe`, MMIO, and
 //! linker-symbol references; integration glue (linker symbols, MMU
 //! enable, MMIO maps) lives in `kernel/src/mem/kvm.rs` and is layered
 //! on top of these primitives.
@@ -24,4 +25,5 @@
 
 pub mod page_alloc;
 pub mod page_table;
+pub mod small_slab;
 pub mod uspace;
