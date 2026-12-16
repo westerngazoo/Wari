@@ -530,10 +530,29 @@ mod tests {
 
 // ── Kani proof harnesses (PR DI-6) ───────────────────────────────
 //
-// Run with `cargo kani --harness <name>`. The harnesses prove
-// totality: for any byte slice of bounded length, parse_from_wasm
-// returns Ok or Err — never panics, never reads out of bounds,
-// never returns a view whose slices escape the input bounds.
+// The harnesses prove totality: for any byte slice of bounded
+// length, parse_from_wasm returns Ok or Err — never panics, never
+// reads out of bounds, never returns a view whose slices escape the
+// input bounds.
+//
+// Run both with:
+//
+//     cargo kani -p wari-driver-iface -Z unstable-options \
+//         --cbmc-args --max-field-sensitivity-array-size 0
+//
+// About 8 minutes for parse_total_on_64_bytes and 1 second for
+// leb128_total_on_8_bytes on an Apple M-series laptop under load.
+//
+// Every input index in the parser is symbolic, so CBMC's default
+// field-by-field tracking of the 64-byte buffer turns each read into
+// a 64-way select; turning it off (array theory instead) cut symbolic
+// execution from about 13 minutes to under 3. Without the flag the
+// 64-byte harness did not finish in 20 minutes. The flag changes how
+// CBMC encodes the buffer, not what is proved.
+//
+// The inputs are drawn whole with `kani::any()`: filling them in a
+// loop costs one unwinding per byte, which the unwind bounds below
+// are not sized for.
 
 #[cfg(kani)]
 mod kani_proofs {
@@ -542,13 +561,19 @@ mod kani_proofs {
     /// Bounded harness: any 64-byte input either parses to an
     /// `Ok(view)` whose `header` reference lies inside the input,
     /// or returns `Err` cleanly.
+    ///
+    /// Unwind 29 covers the longest loop: the section walk starts at
+    /// byte 8 and every section takes at least 2 bytes (id + size),
+    /// so it runs at most 28 times. The other loops are shorter (the
+    /// name memcmp is 20 bytes, LEB128 stops at 5). Kani's unwinding
+    /// assertions fail if any bound is too small, so the bound can
+    /// only cost time, never soundness. 64 bytes is enough to reach
+    /// `Ok`: 31 bytes of preamble, section header and name leave 33
+    /// for the 16-byte manifest header.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(29)]
     fn parse_total_on_64_bytes() {
-        let mut buf = [0u8; 64];
-        for b in &mut buf {
-            *b = kani::any();
-        }
+        let buf: [u8; 64] = kani::any();
         let result = parse_from_wasm(&buf);
         if let Ok(view) = result {
             // Header reference must point inside `buf`.
@@ -566,10 +591,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(8)]
     fn leb128_total_on_8_bytes() {
-        let mut buf = [0u8; 8];
-        for b in &mut buf {
-            *b = kani::any();
-        }
+        let buf: [u8; 8] = kani::any();
         // Either Ok(value, off) with off <= 5, or Err — no panic.
         if let Ok((_, off)) = read_leb128_u32(&buf, 0) {
             kani::assert(off <= 5, "LEB128 read past 5 bytes");
