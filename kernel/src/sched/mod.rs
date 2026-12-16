@@ -219,6 +219,7 @@ pub fn run() -> Result<(), KernelError> {
         // in its pool slot. See runtime::tier1_pool's yield protocol.
         use runtime::tier1_pool::{self, StepOutcome};
         let outcome = if tier1_pool::is_live(proc_id) {
+            #[cfg(feature = "debug-kernel")]
             kprintln!("[sched] resuming Tier-1 instance proc_id={}", proc_id);
             // Deliver any message a rendezvous parked in this
             // process's msg_regs while it was blocked — this is the
@@ -364,6 +365,7 @@ fn blob_for(module_id: ModuleId) -> &'static [u8] {
     match module_id {
         ModuleId::Tier1Hello => runtime::hello_blob::HELLO_WASM,
         ModuleId::Tier1SockLeak => runtime::sockleak_blob::SOCKLEAK_WASM,
+        ModuleId::Tier1IpcFlood => runtime::ipcflood_blob::IPCFLOOD_WASM,
         // Runtime-loaded module: verified payload held by the
         // registry. Returns the empty slice for a slot that is not
         // Live — same refuse-by-default as the arms below.

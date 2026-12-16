@@ -33,9 +33,10 @@ use std::time::Duration;
 
 use wari_security_tests::{boot_kernel_capture_with_net, markers};
 
-/// Both probes run within the first second of boot; the budget covers
-/// a slow TCG host.
-const WALLCLOCK: Duration = Duration::from_secs(10);
+/// Both probes start once the IPC-flood pair ahead of them
+/// (`apps/ipcflood`, lower proc ids) has finished, about 8 s into boot
+/// on QEMU TCG; the budget covers a slow host.
+const WALLCLOCK: Duration = Duration::from_secs(40);
 
 #[test]
 fn socket_is_closed_when_its_last_cap_goes_and_not_before() {

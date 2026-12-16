@@ -30,7 +30,8 @@
 //! | 1       | Tier-2 UART driver                  |
 //! | 2, 3    | Tier-1 hello A and B                |
 //! | 4       | Tier-2 net driver                   |
-//! | 5..13   | runtime-loaded tenants (`modreg`)   |
+//! | 5..11   | runtime-loaded tenants (`modreg`)   |
+//! | 12, 13  | IPC-flood probe client and server   |
 //! | 14, 15  | socket-leak probes A and B          |
 //!
 //! ## Who derives from whom (ADR-006 step 2)
@@ -48,7 +49,8 @@
 //!
 //! - **Kernel (proc_id=0)**: the authorities — slot 0 UART endpoint,
 //!   1 exit endpoint, 2 Net, 3 demo IPC endpoint, 4 NIC notification,
-//!   5 EventLog. Every cap below is derived from one of them.
+//!   5 EventLog, 6 IPC-flood endpoint. Every cap below is derived
+//!   from one of them.
 //! - **Tier-2 UART driver (proc_id=1)**:
 //!   - slot 0: `Endpoint` cap to `uart_ipc_ep`, rights = `READ`
 //!     (the driver receives sends on this endpoint)
@@ -61,7 +63,8 @@
 //!     (the app sends to exit; corresponds to `caps.exit`)
 //!   - baked tenants also: slot 2 `Net` READ|WRITE badged with the
 //!     proc id; hello A/B slot 3 the demo IPC endpoint READ|WRITE,
-//!     badged with the proc id.
+//!     badged with the proc id; the IPC-flood pair slot 3 the flood
+//!     endpoint READ|WRITE, badged with the proc id, and no Net cap.
 //!   - guards (dynamic, `EVENTLOG` granted): slot 4 `EventLog` READ.
 
 #![allow(dead_code)]
@@ -105,6 +108,13 @@ pub const PROC_ID_TIER2_NET: u8 = 4;
 pub const PROC_ID_TIER1_SOCKLEAK_A: u8 = 14;
 /// See [`PROC_ID_TIER1_SOCKLEAK_A`].
 pub const PROC_ID_TIER1_SOCKLEAK_B: u8 = 15;
+/// Process ids of the IPC-flood probe (`apps/ipcflood`,
+/// `ModuleId::Tier1IpcFlood`, PM-115): the client calls, the server
+/// receives and replies, over an Endpoint only the two of them hold.
+/// Below the socket-leak probes, for the same reason as theirs.
+pub const PROC_ID_TIER1_IPCFLOOD_CLIENT: u8 = 12;
+/// See [`PROC_ID_TIER1_IPCFLOOD_CLIENT`].
+pub const PROC_ID_TIER1_IPCFLOOD_SERVER: u8 = 13;
 
 /// Baked Tier-1 instances that hold the default Tier-1 caps and a Net
 /// cap: hello A and B, socket-leak probe A and B. Sizes the endpoint
@@ -163,6 +173,7 @@ const AUTH_NET: u8 = 2;
 const AUTH_IPC_DEMO_EP: u8 = 3;
 const AUTH_NIC_NOTIF: u8 = 4;
 const AUTH_EVENTLOG: u8 = 5;
+const AUTH_IPC_FLOOD_EP: u8 = 6;
 
 const RW: u8 = CAP_RIGHT_READ | CAP_RIGHT_WRITE;
 
@@ -237,12 +248,15 @@ fn grant(
 /// - **Postcondition on success**:
 ///   - The kernel's CSpace (proc 0) holds one root cap per object: the
 ///     UART and exit endpoints, the Net object, the demo IPC endpoint,
-///     the NIC notification and the EventLog facility.
+///     the NIC notification, the EventLog facility and the IPC-flood
+///     endpoint.
 ///   - Every module cap is a child of one of those roots: UART driver
 ///     READ on the UART endpoint; each baked Tier-1 WRITE on stdout and
 ///     exit, READ|WRITE on the demo endpoint and READ|WRITE on Net,
 ///     badged with its proc id; the net driver READ|WRITE on Net and on
-///     the NIC notification.
+///     the NIC notification; the IPC-flood pair WRITE on stdout and
+///     exit and READ|WRITE on the flood endpoint, badged with its proc
+///     id.
 ///   - Every object's refcount equals the number of caps naming it.
 /// - **Errors**: `OutOfHandles` if a pool overflows; `InvalidArgument`
 ///   if a slot is already occupied. Either way boot stops.
@@ -256,6 +270,7 @@ pub fn init_root_caps() -> Result<(), KernelError> {
     let uart_ipc_ep = pools.endpoints.alloc(Endpoint::new())?;
     let kernel_exit_ep = pools.endpoints.alloc(Endpoint::new())?;
     let demo_ep = pools.endpoints.alloc(Endpoint::new())?;
+    let flood_ep = pools.endpoints.alloc(Endpoint::new())?;
     // Phase 1b QEMU = VirtIO (nic_kind 0); VF2 = GMAC (1). R2S
     // first-light never reaches init_root_caps (kmain halts before
     // it), but this must compile; 0 is a placeholder never observed.
@@ -280,6 +295,7 @@ pub fn init_root_caps() -> Result<(), KernelError> {
     // EventLog is a singleton facility (one kernel ring): the cap names
     // authority, not a pool object, so pool_index is unused.
     install_authority(cs, AUTH_EVENTLOG, ObjectKind::EventLog, 0, CAP_RIGHT_READ)?;
+    install_authority(cs, AUTH_IPC_FLOOD_EP, ObjectKind::Endpoint, flood_ep, RW)?;
 
     // Tier-2 UART driver: receives on the UART endpoint.
     if caps_for(Tier::Two, ModuleId::Tier2Uart).mmio_uart {
@@ -313,6 +329,12 @@ pub fn init_root_caps() -> Result<(), KernelError> {
     }
     for pid in [PROC_ID_TIER1_HELLO, PROC_ID_TIER1_HELLO_B] {
         grant(cs, pid, SLOT_IPC, AUTH_IPC_DEMO_EP, RW, pid as u32)?;
+    }
+    // IPC-flood pair (PM-115): stdout + exit and their own Endpoint.
+    // No Net cap: the probe only blocks on IPC.
+    for pid in [PROC_ID_TIER1_IPCFLOOD_CLIENT, PROC_ID_TIER1_IPCFLOOD_SERVER] {
+        install_tier1_caps(cs, pid, &caps_for(Tier::One, ModuleId::Tier1IpcFlood))?;
+        grant(cs, pid, SLOT_IPC, AUTH_IPC_FLOOD_EP, RW, pid as u32)?;
     }
 
     // Bind the NIC IRQ. QEMU virt routes VirtIO MMIO devices to PLIC

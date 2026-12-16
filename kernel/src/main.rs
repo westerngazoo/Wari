@@ -359,6 +359,23 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
             );
         }
     }
+    // IPC-flood probe (`apps/ipcflood`, PM-115): a client and a server
+    // that block on IPC tens of thousands of times. The kernel heap
+    // must stay flat across them (tier1_pool reports its cursor);
+    // checked by tests/security/tests/ipc_block_no_leak.rs. A failed
+    // registration costs the probe, not the boot.
+    for pid in [
+        cap::PROC_ID_TIER1_IPCFLOOD_CLIENT,
+        cap::PROC_ID_TIER1_IPCFLOOD_SERVER,
+    ] {
+        if let Err(e) = sched::register_tenant(pid, cap::Tier::One, cap::ModuleId::Tier1IpcFlood) {
+            kprintln!(
+                "wari sched: ipc-flood probe {} register failed: {:?}",
+                pid,
+                e
+            );
+        }
+    }
     // Module-registry self-test (Phase-2 p2a): push the signed hello
     // envelope through the FULL runtime path — stage → ed25519 verify
     // → minimal-cap install → scheduler registration — as if it had
