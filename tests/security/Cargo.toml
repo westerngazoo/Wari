@@ -27,3 +27,9 @@ publish = false
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# `wasmi_block_alloc.rs` pins what the kernel's wasmi allocates per
+# IPC block (PM-115). Same exact version and features as the kernel's
+# (kernel/Cargo.toml), so the test measures the engine the kernel runs.
+wasmi = { version = "=0.32.3", default-features = false }

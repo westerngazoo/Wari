@@ -34,7 +34,7 @@ use core::ptr::addr_of_mut;
 use wari_sched::net_wait::{classify_accept, AcceptPoll, NetWaiters};
 use wasmi::Error;
 
-use crate::cap::syscall::{net_socket_accept_on, net_socket_accept_resolve, E_INVAL};
+use crate::cap::syscall::{net_socket_accept_on, net_socket_accept_resolve, E_INVAL, E_NOMEM};
 use crate::cap::MAX_PROCS;
 use crate::kprintln;
 use crate::runtime::tier1_pool::{self, IpcBlock};
@@ -85,8 +85,12 @@ pub fn accept(pid: u8, slot: u32) -> Result<i32, Error> {
 /// Record `pid` as waiting on `handle`, mark it blocked and produce the
 /// yield. A refused registration (the tenant already waits, impossible
 /// for a running tenant) answers `E_INVAL` instead of suspending it
-/// without a waker.
+/// without a waker. A kernel heap with no room for the suspension
+/// answers `E_NOMEM` (PM-115).
 fn block(pid: u8, handle: u32) -> Result<i32, Error> {
+    if !crate::runtime::heap::room_to_suspend() {
+        return Ok(E_NOMEM);
+    }
     if waiters().register(pid, handle).is_err() {
         return Ok(E_INVAL);
     }
