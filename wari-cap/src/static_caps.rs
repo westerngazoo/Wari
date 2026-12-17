@@ -46,6 +46,11 @@ pub enum ModuleId {
     /// dies holding sockets. Same boolean caps as the hello app; like
     /// it, the boot path additionally installs a Net cap.
     Tier1SockLeak,
+    /// The baked IPC-flood probe (`apps/ipcflood`, PM-115): a Tier-1
+    /// pair that blocks on IPC tens of thousands of times. Same
+    /// boolean caps as the hello app; the boot path additionally
+    /// installs the pair's own Endpoint cap, and no Net cap.
+    Tier1IpcFlood,
     /// The Tier-2 net driver (PR Net-4a). Cap authority lives in
     /// the new `ObjectKind::Net`, not in the legacy boolean `Caps`,
     /// so `caps_for(Tier::Two, Tier2Net)` returns `Caps::empty()`.
@@ -119,7 +124,9 @@ pub const TIER2_UART_DRIVER_CAPS: Caps = Caps {
 pub const fn caps_for(tier: Tier, module_id: ModuleId) -> Caps {
     match (tier, module_id) {
         (Tier::Two, ModuleId::Tier2Uart) => TIER2_UART_DRIVER_CAPS,
-        (Tier::One, ModuleId::Tier1Hello | ModuleId::Tier1SockLeak) => TIER1_DEFAULT_CAPS,
+        (Tier::One, ModuleId::Tier1Hello | ModuleId::Tier1SockLeak | ModuleId::Tier1IpcFlood) => {
+            TIER1_DEFAULT_CAPS
+        }
         // Runtime-loaded tenants: stdout + exit, nothing else. Any
         // wider authority is an explicit later grant (the AI-layer
         // Supervisor's job), never a default. Deliberately identical
@@ -176,12 +183,23 @@ mod tests {
         // ... nor the socket-leak probe.
         let c = caps_for(Tier::Two, ModuleId::Tier1SockLeak);
         assert_eq!(c, Caps::empty());
+        // ... nor the IPC-flood probe.
+        let c = caps_for(Tier::Two, ModuleId::Tier1IpcFlood);
+        assert_eq!(c, Caps::empty());
     }
 
     #[test]
     fn tier1_sockleak_has_the_default_tier1_caps() {
         assert_eq!(
             caps_for(Tier::One, ModuleId::Tier1SockLeak),
+            caps_for(Tier::One, ModuleId::Tier1Hello),
+        );
+    }
+
+    #[test]
+    fn tier1_ipcflood_has_the_default_tier1_caps() {
+        assert_eq!(
+            caps_for(Tier::One, ModuleId::Tier1IpcFlood),
             caps_for(Tier::One, ModuleId::Tier1Hello),
         );
     }

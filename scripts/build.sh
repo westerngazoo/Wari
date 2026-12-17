@@ -86,7 +86,7 @@ trap 'echo ""; echo "!! BUILD FAILED at step: $STEP (build number NOT advanced)"
 # ── args ────────────────────────────────────────────────────────
 PROFILE="${1:-}"
 shift || true
-PROGRAMS="hello,guard,hog,sockleak"
+PROGRAMS="hello,guard,hog,sockleak,ipcflood"
 BUMP=1
 PUBLISH=0
 DEV_KEYS=0

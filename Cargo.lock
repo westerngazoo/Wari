@@ -929,6 +929,13 @@ name = "wari-ipc"
 version = "0.0.1"
 
 [[package]]
+name = "wari-ipcflood"
+version = "0.0.1"
+dependencies = [
+ "wari-driver-iface",
+]
+
+[[package]]
 name = "wari-kernel"
 version = "0.0.1"
 dependencies = [
@@ -973,6 +980,9 @@ dependencies = [
 [[package]]
 name = "wari-security-tests"
 version = "0.0.1"
+dependencies = [
+ "wasmi",
+]
 
 [[package]]
 name = "wari-sockleak"

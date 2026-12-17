@@ -410,7 +410,8 @@ pub use crate::cap::boot::SLOT_EVENTLOG;
 /// - `2`  lagged; the oldest surviving record was written — the gap
 ///   is `event.seq - your_cursor`.
 /// - `E_PERM` (-1)  no `EventLog` cap.
-/// - `E_NOMEM` (-3) linear memory export missing or `out_ptr` OOB.
+/// - `E_NOMEM` (-3) linear memory export missing or `out_ptr` OOB, or
+///   up to date with no room in the kernel heap to block (PM-115).
 fn event_read_impl(
     caller: &mut Caller<'_, Tier1HostState>,
     pid: u8,
@@ -444,6 +445,11 @@ fn event_read_impl(
             // Because `Engine::default` runs without fuel, that poll
             // would busy-spin, which is exactly why the set is sized
             // so the arm is unreachable.
+            // No room in the kernel heap for the suspension: an error,
+            // not a block (PM-115).
+            if !crate::runtime::heap::room_to_suspend() {
+                return Ok(crate::cap::syscall::E_NOMEM);
+            }
             if register_waiter(pid) {
                 return Err(block_on_event_ring(pid));
             }

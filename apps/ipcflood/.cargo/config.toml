@@ -1,0 +1,11 @@
+[build]
+target = "wasm32-unknown-unknown"
+
+# One 64 KiB page of linear memory instead of the 17 pages (1.1 MiB)
+# the default 1 MiB stack asks for. The kernel heap is a bump arena
+# that never returns an instance's memory, and the baked tenants
+# already fill most of it: two more at the default size leave no room
+# for the socket-leak probes that start after this pair. The probe
+# needs a 40-byte message and a few stack frames.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=16384"]

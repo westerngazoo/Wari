@@ -37,8 +37,9 @@ a new handler that breaks either is a soundness bug, not a style
 issue:
 
 1. Per **R2**, an interrupt handler allocates nothing. The bump
-   allocator's `HEAP_CURSOR` is a `static mut` with no reentrancy
-   guard; an allocating handler that preempts `alloc()` corrupts it.
+   allocator's `HEAP_CURSOR` and the small-block pool's index are
+   `static mut` with no reentrancy guard; an allocating handler that
+   preempts `alloc()` corrupts them.
 2. A handler must not touch capability or scheduler state.
    `cap::object_pools()` is a *safe* function returning
    `&'static mut`; a handler calling it while ordinary kernel code
@@ -146,16 +147,58 @@ unaligned access faults.
 `../goose-os/docs/unsafe-audit.md` follow-up #1. Wari cherry-picks
 with the alignment fix.
 
-### INV-12 · Bump-Allocator Arena Is Boot-Only
+### INV-12 · Kernel Heap: Boot-Only Bump Arena Plus a Fixed Small-Block Pool
 
-> The runtime bump allocator's arena `[HEAP_CURSOR, HEAP_END)` is
-> initialized exactly once during `kvm::init()` and never re-initialized.
-> After init, the arena is mutated only by `alloc()` calls; `dealloc()`
-> is a no-op (Phase 0: arena-per-boot, no free).
+> The kernel heap (`runtime/heap.rs`) has two parts.
+>
+> 1. **Bump arena.** `[HEAP_CURSOR, HEAP_END)` is initialized exactly
+>    once during `kvm::init()` and never re-initialized. After init it
+>    is mutated only by `alloc()`, `HEAP_CURSOR <= HEAP_END` always
+>    holds, and freeing a bump range is a no-op (arena-per-boot).
+> 2. **Small-block pool** (PM-115). Every request of at most 128 bytes
+>    and alignment is served from a static pool of 128-byte blocks
+>    reserved at link time (`SMALL_MEM`), and only from it. A block is
+>    handed out only while free and returns to the pool when freed. A
+>    full pool fails the request; it never falls back to the bump, so
+>    a request that is freed never leaks.
+>
+> A host fn that is about to block a tenant first checks
+> `heap::room_to_suspend()` and answers `E_NOMEM` when the pool lacks
+> the two blocks a suspension takes. A tenant therefore cannot drive
+> the kernel into an allocation failure by blocking.
 
-**Consequence**: bump allocator's `unsafe` blocks rely on INV-1 (single-
-hart) for cursor exclusivity AND on the post-init guarantee that
-`HEAP_CURSOR <= HEAP_END` is the only relevant invariant.
+**Consequence**: the allocator's `unsafe` blocks rely on INV-1 (single-
+hart) for exclusive access to the cursor and the pool index, and on the
+post-init guarantee that `HEAP_CURSOR <= HEAP_END`.
+
+**How R2 reads against this**: wasmi 0.32.3 boxes a host error every
+time a host fn suspends a tenant (two 88-byte boxes, one freed at once,
+the other on resume). Those boxes come out of the pool, which is the
+pre-allocated static slab R2 allows. Their number is bounded (one live
+box per blocked tenant plus one transient), and they are freed on
+resume. R2 is read as "no allocation from the bump arena and no
+unbounded allocation in dispatch or host-fn context". R2 is not
+rewritten.
+
+**The pool is a hard cap on every small object wasmi allocates**, not
+only on suspension boxes: a host error of any kind (including
+`proc_exit` and traps) and the small allocations of module
+instantiation come out of it too. After a full boot it holds 279 of
+4 096 blocks (measured on QEMU, constant across 120 000 IPC blocks),
+and a tenant retains at most one block while blocked. A small request
+that finds the pool full prints `[heap] small-block pool full` before
+the caller's allocation-failure path stops the kernel. Only the
+suspension paths are guarded today; whether unguarded small requests
+should fall back to the bump arena is an open decision, and the cap
+must be revisited before modules are uploaded over the network.
+
+**Enforcement**: the boot self-test `heap::self_test` (with one block
+left a suspension is refused, with two it is accepted),
+`wari_mem::small_slab` host tests (bookkeeping),
+`tests/security/tests/wasmi_block_alloc.rs` (pins wasmi's two 88-byte
+boxes per block), and `tests/security/tests/ipc_block_no_leak.rs`
+(more than 120 000 blocks at boot with a flat heap cursor). Before
+PM-115 the kernel stopped after about 9 400 blocks.
 
 **When this breaks**: Phase 1's real allocator lands. INV-12 retires; a
 new INV covers the replacement allocator's invariants (free-list
@@ -1037,6 +1080,9 @@ is INV-32.
 | `kernel/src/mem/kvm.rs` (`init`, end)   | `runtime::heap::init(runtime_heap_start, runtime_heap_end)`        | INV-1, INV-12 | One-time boot install of the bump arena |
 | `kernel/src/runtime/heap.rs` (`init`)   | `static mut HEAP_CURSOR/HEAP_END` write                            | INV-1, INV-12 | Single-hart boot-only init of the arena |
 | `kernel/src/runtime/heap.rs` (`alloc`)  | `static mut HEAP_CURSOR` read/write                                | INV-1, INV-12 | Single-hart cursor advance, post-init |
+| `kernel/src/runtime/heap.rs` (`alloc`, `dealloc`) | `static mut SMALL_INDEX` take/free through a raw pointer | INV-1, INV-12 | Single-hart pool bookkeeping; `free` refuses an index not taken |
+| `kernel/src/runtime/heap.rs` (`room_to_suspend`, `small_blocks_in_use`) | `static mut SMALL_INDEX` count read | INV-1, INV-12 | Single-hart read, no reference outlives the call |
+| `kernel/src/runtime/tier1_pool.rs` (`note_ipc_block`) | `static mut IPC_BLOCKS` increment              | INV-1        | Scheduler step path only, never from an interrupt handler |
 | `kernel/src/runtime/sign.rs` (`verify`) | ed25519 verify of envelope vs. `ACCEPTED_PUBKEY`                   | INV-13       | First gate before any Tier-2 wasmi parse |
 | `kernel/src/mmio/dma_mem.rs` (`claim`, `write_desc`, `read_desc`) | `static mut STATE` read/write (ring owner, entry count) | INV-1 | Single-hart host-fn context; raw pointers only, no reference to the static |
 | `kernel/src/mmio/dma_mem.rs` (`store`, `read_desc`, `claim`) | Volatile 64-bit access to `static mut MEM` (kernel-owned DMA descriptor tables) | INV-1, INV-25 | Bounds and alignment by construction; volatile because the device reads this memory |

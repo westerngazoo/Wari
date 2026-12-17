@@ -109,6 +109,40 @@ fn pool() -> &'static mut [Option<Tier1Slot>; MAX_PROCS] {
     unsafe { &mut *addr_of_mut!(TIER1_POOL) }
 }
 
+/// IPC blocks between two `[heap]` console reports. A report every
+/// 10 000 blocks is a line every few seconds under an IPC flood and
+/// rare otherwise; `tests/security/tests/ipc_block_no_leak.rs` reads
+/// the reports to check a block costs the kernel heap nothing (PM-115).
+const HEAP_REPORT_EVERY: u32 = 10_000;
+
+/// IPC blocks since boot, all tenants. Wraps; only its residue
+/// modulo [`HEAP_REPORT_EVERY`] matters.
+static mut IPC_BLOCKS: u32 = 0;
+
+/// Count one IPC block and, every [`HEAP_REPORT_EVERY`] blocks, print
+/// the kernel heap's cursor (`runtime::heap::diagnostic_state`).
+fn note_ipc_block() {
+    // SAFETY: INV-1 (single-hart). IPC_BLOCKS is only touched here,
+    // from the scheduler's step path, never from an interrupt handler.
+    let n = unsafe {
+        let p = addr_of_mut!(IPC_BLOCKS);
+        *p = (*p).wrapping_add(1);
+        *p
+    };
+    if n % HEAP_REPORT_EVERY == 0 {
+        let (cursor, end) = crate::runtime::heap::diagnostic_state();
+        let (small, cap) = crate::runtime::heap::small_blocks_in_use();
+        kprintln!(
+            "[heap] ipc blocks={} cursor={:#x} end={:#x} small={}/{}",
+            n,
+            cursor,
+            end,
+            small,
+            cap
+        );
+    }
+}
+
 /// What one scheduling step of a tenant produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -267,6 +301,7 @@ fn settle(proc_id: u8, call: Result<ResumableCall, wasmi::Error>) -> StepOutcome
                 // host fn already blocked the process kernel-side.
                 if let Some(slot) = pool()[proc_id as usize].as_mut() {
                     slot.invocation = Some(inv);
+                    note_ipc_block();
                     return StepOutcome::Blocked;
                 }
                 // Slot vanished mid-call: impossible under INV-1;

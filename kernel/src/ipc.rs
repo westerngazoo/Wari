@@ -193,6 +193,8 @@ fn reply_waiter_on(ep_idx: u16) -> Option<u8> {
 
 /// `wari::ipc_send(slot, msg_ptr) -> i32` — deliver a message;
 /// blocks only if no receiver is waiting.
+/// `E_NOMEM` without side effects if the kernel heap has no room to
+/// block the caller (`runtime::heap::room_to_suspend`, PM-115).
 pub fn ipc_send_impl(
     caller: &mut Caller<'_, Tier1HostState>,
     proc_id: u8,
@@ -205,6 +207,8 @@ pub fn ipc_send_impl(
 /// `wari::ipc_call(slot, msg_ptr) -> i32` — send + await the reply.
 /// The reply overwrites the same `msg_ptr` buffer (seL4 MR-style
 /// in/out). Always ends blocked until replied.
+/// `E_NOMEM` without side effects if the kernel heap has no room to
+/// block the caller (`runtime::heap::room_to_suspend`, PM-115).
 pub fn ipc_call_impl(
     caller: &mut Caller<'_, Tier1HostState>,
     proc_id: u8,
@@ -227,6 +231,13 @@ fn do_send_like(
         Ok(r) => r,
         Err(e) => return Ok(e),
     };
+    // A send or call may block, and blocking costs pool blocks: refuse
+    // before any state changes if the pool has none left (PM-115).
+    // After the cap check, so a caller without the cap learns nothing
+    // about the pool.
+    if !crate::runtime::heap::room_to_suspend() {
+        return Ok(E_NOMEM);
+    }
     // The receiver sees the badge of the cap we invoked, never the
     // bytes we wrote in its place (INV-15).
     let msg = match read_msg(caller, msg_ptr) {
@@ -283,6 +294,8 @@ fn do_send_like(
 
 /// `wari::ipc_recv(slot, msg_ptr) -> i32` — receive a message into
 /// `msg_ptr`; blocks if no sender is waiting.
+/// `E_NOMEM` without side effects if the kernel heap has no room to
+/// block the caller (`runtime::heap::room_to_suspend`, PM-115).
 pub fn ipc_recv_impl(
     caller: &mut Caller<'_, Tier1HostState>,
     proc_id: u8,
@@ -293,6 +306,10 @@ pub fn ipc_recv_impl(
         Ok((i, _)) => i,
         Err(e) => return Ok(e),
     };
+    // As in `do_send_like`: a recv may block (PM-115).
+    if !crate::runtime::heap::room_to_suspend() {
+        return Ok(E_NOMEM);
+    }
     let pools = object_pools();
     let peer = pools
         .endpoints

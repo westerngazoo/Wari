@@ -603,4 +603,26 @@ pub mod markers {
     /// init failed — including when the driver's INV-25 self-check
     /// refused to proceed (`dma_escape.rs`).
     pub const NET_UP: &str = "[net] smoltcp interface up";
+
+    /// `apps/ipcflood` (PM-115): one instance finished every round of
+    /// its IPC flood. Printed once by the client and once by the server.
+    pub const IPCFLOOD_DONE: &str = "[ipcflood] done";
+
+    /// `apps/ipcflood`: an IPC call failed before the flood finished.
+    pub const IPCFLOOD_FAILED: &str = "[ipcflood] ipc error";
+
+    /// `kernel/src/runtime/tier1_pool.rs` (PM-115): the periodic report
+    /// of the kernel heap, every 10 000 IPC blocks. Followed by the
+    /// block count, then `cursor=0x…`.
+    pub const HEAP_REPORT: &str = "[heap] ipc blocks=";
+
+    /// `kernel/src/main.rs` (PM-115): at boot, with one block left in
+    /// the small-block pool the kernel refused to block a tenant, and
+    /// with two it accepted.
+    pub const HEAP_FULL_POOL_REFUSES: &str =
+        "[heap] self-test: a full small-block pool refuses a suspension";
+
+    /// `kernel/src/runtime/heap.rs`: a small request found the pool
+    /// full. Never expected in a test run.
+    pub const HEAP_POOL_FULL: &str = "[heap] small-block pool full";
 }
