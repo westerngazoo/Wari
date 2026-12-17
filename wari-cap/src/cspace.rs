@@ -72,16 +72,15 @@ pub const MAX_PROCS: usize = 16;
 /// second — the ABA that INV-17 rules out. So a slot that reaches this
 /// value stops accepting caps instead of wrapping to 0 (the same choice
 /// as a saturating reference count: lose the resource, keep the
-/// guarantee). It is also the generation the `CapId::ROOT` sentinel
-/// encodes, which no real cap may carry.
+/// guarantee).
 ///
 /// 65 535 installs into one slot of one CSpace are needed to retire it.
 pub const GENERATION_RETIRED: u16 = u16::MAX;
 
 /// Per-process capability table.
 ///
-/// Constructed at process spawn (PR 2), torn down at process exit
-/// after revocation cascade (PR 3).
+/// Constructed at process spawn, emptied at process exit by
+/// `wari_cap::revoke::teardown`.
 #[repr(C)]
 pub struct CSpace {
     /// The capability slots. Index by `u8` (slot < CSPACE_SLOTS).
@@ -225,7 +224,13 @@ impl CSpace {
     ///
     /// ```
     /// use wari_cap::cspace::CSpace;
-    /// assert!(CSpace::new().accepts_a_cap(0));
+    /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+    /// let mut cs = CSpace::new();
+    /// assert!(cs.accepts_a_cap(0));
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+    /// cs.insert_root(0, cap).unwrap();
+    /// assert!(!cs.accepts_a_cap(0)); // occupied
     /// ```
     pub fn accepts_a_cap(&self, slot: u8) -> bool {
         let s = slot as usize;

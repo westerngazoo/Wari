@@ -400,7 +400,12 @@ one boot. The counter then saturates at `GENERATION_RETIRED`
 occupants of a slot ever carry the same generation and a cached handle
 that records one (the registered ring handles,
 `kernel/src/cap/ring_drain.rs`) cannot match a later cap. The cost is
-one slot of one CSpace, lost for the rest of the boot. Host tests:
+one slot of one CSpace, lost until that CSpace is rebuilt — today when
+its proc id is reused (see below); for the rest of the boot once
+teardown keeps the generations. That second case needs a decision
+before the kernel adopts teardown: a tenant can retire one of its own
+*boot-granted* slots (65 535 mint/delete cycles on it), and the next
+tenant given that proc id could then not be granted its caps. Host tests:
 `a_retired_slot_takes_no_cap_and_is_skipped` (`wari_cap::cspace`) and
 `insert_refuses_a_retired_slot` (`wari_cap::revoke`).
 
@@ -408,9 +413,10 @@ Still open: re-using a proc id rebuilds its CSpace with
 `CSpace::new()`, which resets every generation to 0
 (`kernel/src/cap/boot.rs`). `wari_cap::revoke::teardown` is the
 replacement — it empties a dead process's CSpace and keeps the
-generations (host tests `teardown_*`, Kani
-`teardown_empties_the_cspace_and_never_lowers_a_generation`) — and the
-kernel adopts it with the process-exit teardown.
+generations (host tests `teardown_*` and the teardown step of the
+property test against the scan oracle; no Kani harness, see
+`wari-cap/src/proofs.rs`) — and the kernel adopts it with the
+process-exit teardown.
 
 ### INV-18 · CSpace Slot Index Bounds *(Phase 1b)*
 

@@ -206,6 +206,11 @@ const MAX_WALK_STEPS: usize = 2 * MAX_PROCS * CSPACE_SLOTS;
 /// or subtrees under someone else's cap: revoking them here takes only
 /// the process's own branch and leaves the giver's cap in place.
 ///
+/// **Not for the kernel's own proc id.** Every cap in the system
+/// derives from an authority the kernel holds in proc 0, so tearing
+/// that CSpace down revokes all of them. This function does not refuse
+/// it — which proc ids may die is the caller's policy.
+///
 /// # Contract
 ///
 /// - **Precondition**: none; bounds are checked here.

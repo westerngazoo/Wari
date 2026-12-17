@@ -59,7 +59,9 @@ impl RevokeSet {
 // ─────────────────────────────────────────────────────────────────
 
 /// Place `cap` (slot already checked empty, parent already checked
-/// live) with the slot's generation. No links.
+/// live) with the slot's generation. No links. It does not know about
+/// retired slots (`GENERATION_RETIRED`): the sequences are far too
+/// short to saturate a counter, and the unit tests cover the refusal.
 pub(crate) fn insert(cs: &mut [CSpace; MAX_PROCS], proc_id: u8, slot: u8, mut cap: Cap) {
     let space = &mut cs[proc_id as usize];
     cap.generation = space.generations[slot as usize] as u32;
@@ -95,15 +97,20 @@ pub(crate) fn revoke(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, proc
     clear(cs, pools, &set);
 }
 
-/// Tenant teardown, the obvious way: revoke each cap the process
-/// still holds, one full scan each.
+/// Tenant teardown as one set: every cap the process holds is a
+/// revoke target at once, then a single discovery and a single clear.
+/// Deliberately not the slot-by-slot loop `crate::revoke::teardown`
+/// uses, so the two agree only if that loop is right.
 #[cfg(test)]
 pub(crate) fn teardown(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, proc_id: u8) {
+    let mut set = RevokeSet::new();
     for slot in 0..CSPACE_SLOTS {
         if !cs[proc_id as usize].slots[slot].is_empty() {
-            revoke(cs, pools, proc_id, slot as u8);
+            set.add(proc_id, slot as u8);
         }
     }
+    discover(cs, &mut set);
+    clear(cs, pools, &set);
 }
 
 // NOTE on loop bounds: indices iterate as `usize` and are cast to `u8`
