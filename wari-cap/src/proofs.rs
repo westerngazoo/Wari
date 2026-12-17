@@ -302,7 +302,7 @@ fn capid_round_trips() {
 
 use crate::cspace::{CSpace, MAX_PROCS};
 use crate::objects::{Endpoint, ObjectPools};
-use crate::revoke::{delete, insert, revoke};
+use crate::revoke::{delete, insert, revoke, teardown};
 use crate::tree::{self, Link, SlotRef};
 
 const TREE_NODES: usize = 4;
@@ -464,6 +464,63 @@ fn delete_hands_the_children_to_the_grandparent() {
                     };
                     let expect = k != d && !(parent[k] == d && d == 0) && new_parent == i;
                     assert!(listed[k] == expect);
+                }
+            }
+        }
+    }
+}
+
+/// Teardown (PM-111) leaves the dead process without a cap, takes with
+/// it exactly the caps derived from one of its own — in any CSpace —
+/// and never lowers a generation: every emptied slot's counter went up
+/// by one, every other one is unchanged. So the next process given that
+/// proc id inherits nothing, and no reference to the old one's caps
+/// matches (INV-17, INV-34).
+///
+/// `AT` puts nodes 0 and 1 in proc 0, node 2 in proc 1 and node 3 in
+/// the last proc, so the three procs torn down cover: the process that
+/// owns the root (everything goes), one holding a derived cap with or
+/// without children elsewhere, and one holding only a leaf. Only the
+/// four slots in use are read back; `is_vacant` over 256 slots is
+/// covered by the host tests.
+///
+/// Unwind bound: as for revoke, plus the 256-slot scan in `teardown`.
+#[kani::proof]
+#[kani::unwind(257)]
+fn teardown_empties_the_cspace_and_never_lowers_a_generation() {
+    const DYING: [u8; 3] = [0, 1, (MAX_PROCS - 1) as u8];
+    for s in 0..SHAPES {
+        for d in 0..DYING.len() {
+            let dying = DYING[d];
+            let mut cs = [const { CSpace::new() }; MAX_PROCS];
+            let mut pools = ObjectPools::new();
+            let parent = shape(s);
+            build_tree(&mut cs, &mut pools, &parent);
+            let mut before = [0u16; TREE_NODES];
+            for i in 0..TREE_NODES {
+                before[i] = cs[AT[i].0 as usize].generation(AT[i].1);
+            }
+            assert!(teardown(&mut cs, &mut pools, dying).is_ok());
+            for i in 0..TREE_NODES {
+                let mut doomed = false;
+                for k in 0..TREE_NODES {
+                    doomed |= AT[k].0 == dying && descends_from(&parent, i, k);
+                }
+                let gone = cs[AT[i].0 as usize].get(AT[i].1).is_empty();
+                assert!(gone == doomed);
+                let now = cs[AT[i].0 as usize].generation(AT[i].1);
+                assert!(now == before[i] + u16::from(gone));
+                if gone {
+                    assert!(tree::link(&cs, slot(i)) == Link::NONE);
+                } else {
+                    let listed = children(&cs, i);
+                    for k in 1..TREE_NODES {
+                        let mut k_doomed = false;
+                        for j in 0..TREE_NODES {
+                            k_doomed |= AT[j].0 == dying && descends_from(&parent, k, j);
+                        }
+                        assert!(listed[k] == (!k_doomed && parent[k] == i));
+                    }
                 }
             }
         }
