@@ -862,6 +862,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wari-capchain"
+version = "0.0.1"
+dependencies = [
+ "wari-driver-iface",
+]
+
+[[package]]
 name = "wari-driver-iface"
 version = "0.0.1"
 

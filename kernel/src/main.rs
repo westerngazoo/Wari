@@ -28,6 +28,13 @@
 // This matters most for the next board. A third platform that forgets
 // to add its arm somewhere should fail to compile, loudly, at the line
 // that forgot — not boot into a subtly wrong configuration.
+// The security-probe kernel embeds an unsigned wasm chosen at build
+// time by a test. It must never reach hardware.
+#[cfg(all(feature = "sec-probes", not(feature = "qemu")))]
+compile_error!(
+    "feature `sec-probes` is for the QEMU security harness only \
+     (tests/security); it cannot be combined with a hardware platform."
+);
 #[cfg(not(any(feature = "qemu", feature = "vf2", feature = "r2s")))]
 compile_error!(
     "no platform feature selected: build with --features qemu, vf2, or r2s \
@@ -345,20 +352,6 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
             }
         }
     }
-    // Socket-leak probes (`apps/sockleak`): two baked tenants that
-    // take every free socket and trap. B gets one only if the kernel
-    // released A's at its death — checked on every boot and by
-    // tests/security/tests/socket_release_on_fault.rs. A failed
-    // registration costs the probe, not the boot.
-    for pid in [cap::PROC_ID_TIER1_SOCKLEAK_A, cap::PROC_ID_TIER1_SOCKLEAK_B] {
-        if let Err(e) = sched::register_tenant(pid, cap::Tier::One, cap::ModuleId::Tier1SockLeak) {
-            kprintln!(
-                "wari sched: socket-leak probe {} register failed: {:?}",
-                pid,
-                e
-            );
-        }
-    }
     // Full-pool path of the kernel heap (PM-115): a host fn must
     // refuse to block a tenant when the small-block pool cannot take
     // the suspension. No tenant can fill the pool in a test run, so
@@ -369,37 +362,15 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
         kprintln!("[heap] self-test FAILED: full-pool refusal is broken");
     }
 
-    // IPC-flood probe (`apps/ipcflood`, PM-115): a client and a server
-    // that block on IPC tens of thousands of times. The kernel heap
-    // must stay flat across them (tier1_pool reports its cursor);
-    // checked by tests/security/tests/ipc_block_no_leak.rs. A failed
-    // registration costs the probe, not the boot.
-    for pid in [
-        cap::PROC_ID_TIER1_IPCFLOOD_CLIENT,
-        cap::PROC_ID_TIER1_IPCFLOOD_SERVER,
-    ] {
-        if let Err(e) = sched::register_tenant(pid, cap::Tier::One, cap::ModuleId::Tier1IpcFlood) {
-            kprintln!(
-                "wari sched: ipc-flood probe {} register failed: {:?}",
-                pid,
-                e
-            );
-        }
-    }
-    // Module-registry self-test (Phase-2 p2a): push the signed hello
-    // envelope through the FULL runtime path — stage → ed25519 verify
-    // → minimal-cap install → scheduler registration — as if it had
-    // been uploaded over the wire. It then runs below alongside the
-    // baked tenants, as the first module this kernel ever loaded at
-    // runtime. Deliberate demonstration: it is the same binary as the
-    // demo tenants but holds only stdout+exit, so its IPC and socket
-    // calls are refused by the cap system while it runs and exits
-    // cleanly. Retires into tests/integration/ when the wari-http
-    // upload path becomes the real caller.
-    match runtime::modreg::self_test_spawn() {
-        Ok(_) => {}
-        Err(e) => kprintln!("[modreg] self-test failed: {:?}", e),
-    }
+    // The shipped kernel's own probes and demo modules. A
+    // security-probe kernel registers none of them: the probe in the
+    // two demo slots has the board to itself.
+    #[cfg(not(feature = "sec-probes"))]
+    register_boot_probes();
+    // The probe's whole cost to the kernel heap is the difference
+    // between this line and the one after the scheduler returns.
+    #[cfg(feature = "sec-probes")]
+    report_heap("before probes");
 
     if let Err(e) = sched::run() {
         kprintln!("wari sched: run failed: {:?}", e);
@@ -410,6 +381,8 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
             }
         }
     }
+    #[cfg(feature = "sec-probes")]
+    report_heap("after probes");
     runtime::events::boot_summary();
     kprintln!("[sched] all tenants exited, idling (Ctrl-R = reboot)");
 
@@ -466,6 +439,67 @@ pub extern "C" fn kmain(_hart_id: usize, _dtb_addr: usize) -> ! {
             kdebug!(uart, "rx byte={:#04x} t={}ms", b, now);
         }
     }
+}
+
+/// Register the shipped kernel's boot-time probes and demo modules.
+///
+/// Infallible by design: a failed registration is reported on the
+/// console and costs that probe, never the boot.
+#[cfg(not(feature = "sec-probes"))]
+fn register_boot_probes() {
+    // Socket-leak probes (`apps/sockleak`): two baked tenants that
+    // take every free socket and trap. B gets one only if the kernel
+    // released A's at its death — checked on every boot and by
+    // tests/security/tests/socket_release_on_fault.rs. A failed
+    // registration costs the probe, not the boot.
+    for pid in [cap::PROC_ID_TIER1_SOCKLEAK_A, cap::PROC_ID_TIER1_SOCKLEAK_B] {
+        if let Err(e) = sched::register_tenant(pid, cap::Tier::One, cap::ModuleId::Tier1SockLeak) {
+            kprintln!(
+                "wari sched: socket-leak probe {} register failed: {:?}",
+                pid,
+                e
+            );
+        }
+    }
+    // IPC-flood probe (`apps/ipcflood`, PM-115): a client and a server
+    // that block on IPC tens of thousands of times. The kernel heap
+    // must stay flat across them (tier1_pool reports its cursor);
+    // checked by tests/security/tests/ipc_block_no_leak.rs. A failed
+    // registration costs the probe, not the boot.
+    for pid in [
+        cap::PROC_ID_TIER1_IPCFLOOD_CLIENT,
+        cap::PROC_ID_TIER1_IPCFLOOD_SERVER,
+    ] {
+        if let Err(e) = sched::register_tenant(pid, cap::Tier::One, cap::ModuleId::Tier1IpcFlood) {
+            kprintln!(
+                "wari sched: ipc-flood probe {} register failed: {:?}",
+                pid,
+                e
+            );
+        }
+    }
+    // Module-registry self-test (Phase-2 p2a): push the signed hello
+    // envelope through the FULL runtime path — stage → ed25519 verify
+    // → minimal-cap install → scheduler registration — as if it had
+    // been uploaded over the wire. It then runs below alongside the
+    // baked tenants, as the first module this kernel ever loaded at
+    // runtime. Deliberate demonstration: it is the same binary as the
+    // demo tenants but holds only stdout+exit, so its IPC and socket
+    // calls are refused by the cap system while it runs and exits
+    // cleanly. Retires into tests/integration/ when the wari-http
+    // upload path becomes the real caller.
+    match runtime::modreg::self_test_spawn() {
+        Ok(_) => {}
+        Err(e) => kprintln!("[modreg] self-test failed: {:?}", e),
+    }
+}
+
+/// Print the kernel heap cursor, for a security test to read
+/// (`tests/security/src/lib.rs::markers`).
+#[cfg(feature = "sec-probes")]
+fn report_heap(when: &str) {
+    let (cursor, end) = runtime::heap::diagnostic_state();
+    kprintln!("[heap] {}: cursor={:#x} end={:#x}", when, cursor, end);
 }
 
 /// Kernel panic handler.

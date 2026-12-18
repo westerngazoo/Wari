@@ -66,6 +66,176 @@ pub fn boot_kernel_capture_at(kernel: &Path, wallclock: Duration) -> String {
     boot_capture(kernel, wallclock, &[])
 }
 
+/// Features of the security-probe kernel: `make build`'s (QEMU,
+/// dev-signed drivers) plus `sec-probes`.
+const PROBE_KERNEL_FEATURES: &str = "qemu,dev-keys,sec-probes";
+
+/// Serializes probe-kernel builds inside one test binary: every probe
+/// compiles into the same target directory and the ELF is copied out
+/// before the next build replaces it. Across test binaries nothing
+/// serializes the copy; `cargo test` runs them one at a time, which is
+/// how `make test-security` runs this crate.
+static PROBE_BUILD: Mutex<()> = Mutex::new(());
+
+/// Build a kernel whose two demo tenant slots run `wasm` and nothing
+/// else, boot it under QEMU and capture its UART output.
+///
+/// The kernel is the `sec-probes` variant (`kernel/Cargo.toml`): the
+/// probe gets the demo tenants' proc ids (2 and 3) and their caps
+/// (stdout, exit, a Net cap, one shared Endpoint), no other tenant is
+/// registered, and the kernel heap cursor is printed before and after
+/// the probes run ([`markers::heap_cursor`]). It is built into
+/// `target/sec-probes/`, leaving the shared ELF untouched, the same
+/// way `signing_key_custody.rs` builds its production-keyed kernel.
+///
+/// `name` keys the probe's files under `target/sec-probes/probes/`;
+/// use one name per distinct `wasm`.
+///
+/// # Contract
+///
+/// - Precondition: `make build` has staged the signed drivers the
+///   kernel embeds.
+/// - Returns the captured UART text, as [`boot_kernel_capture`] does.
+///
+/// # Panics
+///
+/// If the probe file cannot be written, the kernel does not build, or
+/// QEMU cannot be spawned.
+pub fn boot_probe_kernel(name: &str, wasm: &[u8], wallclock: Duration) -> String {
+    let root = workspace_root();
+    let target_dir = root.join("target/sec-probes");
+    let probes = target_dir.join("probes");
+    std::fs::create_dir_all(&probes).expect("cannot create the probe directory");
+    let wasm_path = probes.join(format!("{name}.wasm"));
+    let elf_path = probes.join(format!("{name}.elf"));
+
+    {
+        // A test that panicked while building leaves nothing half
+        // done that the next build would trust; take the lock anyway.
+        let _building = PROBE_BUILD.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::write(&wasm_path, wasm).expect("cannot write the probe wasm");
+        let built = Command::new("cargo")
+            .current_dir(root.join("kernel"))
+            .args(["build", "--release", "--no-default-features"])
+            .args(["--features", PROBE_KERNEL_FEATURES])
+            .arg("--target-dir")
+            .arg(&target_dir)
+            .env("WARI_SEC_PROBE_WASM", &wasm_path)
+            .status()
+            .expect("failed to spawn cargo");
+        assert!(built.success(), "probe kernel `{name}` did not build");
+        std::fs::copy(
+            target_dir.join("riscv64gc-unknown-none-elf/release/wari"),
+            &elf_path,
+        )
+        .expect("cannot copy the probe kernel ELF");
+    }
+    boot_capture(&elf_path, wallclock, &[])
+}
+
+/// Build the Tier-1 probe crate `apps/<name>` for wasm and return its
+/// bytes, ready for [`boot_probe_kernel`].
+///
+/// For probes written in Rust that are not part of the shipped image,
+/// so `scripts/build.sh` does not build them.
+///
+/// # Panics
+///
+/// If the crate does not build or its output cannot be read.
+pub fn build_probe_app(name: &str) -> Vec<u8> {
+    let root = workspace_root();
+    let built = Command::new("cargo")
+        .current_dir(root.join("apps").join(name))
+        .args(["build", "--release"])
+        .status()
+        .expect("failed to spawn cargo");
+    assert!(built.success(), "probe app `{name}` did not build");
+    let wasm = root.join(format!(
+        "target/wasm32-unknown-unknown/release/wari_{name}.wasm"
+    ));
+    std::fs::read(&wasm).unwrap_or_else(|e| panic!("cannot read {wasm:?}: {e}"))
+}
+
+/// A module of 66 bytes that recurses until the engine stops it:
+///
+/// ```wat
+/// (module
+///   (func $f (param i32) (local i64 × locals)
+///     (if (i32.eqz (local.get 0)) (then return))
+///     (call $f (i32.sub (local.get 0) (i32.const 1))))
+///   (func (export "_start") (call $f (i32.const depth))))
+/// ```
+///
+/// Hand-assembled, so the harness needs no WAT parser, and Rust
+/// compiled to wasm could not express it: it keeps large frames in
+/// linear memory, not in wasm locals.
+///
+/// # Panics
+///
+/// Never; `locals` above the engine's limit yields a module the engine
+/// rejects, which is the caller's to observe.
+///
+/// ```
+/// let bomb = wari_security_tests::recursion_bomb(500, 2_000);
+/// assert_eq!(&bomb[..4], b"\0asm");
+/// assert_eq!(bomb.len(), 66);
+/// ```
+pub fn recursion_bomb(locals: u32, depth: i32) -> Vec<u8> {
+    let mut f = vec![0x01]; // one group of locals
+    leb(locals, &mut f);
+    f.extend([
+        0x7e, // i64
+        0x20, 0x00, 0x45, 0x04, 0x40, 0x0f, 0x0b, // if (local 0 == 0) return
+        0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x00, 0x0b, // call f(local 0 - 1)
+    ]);
+    let mut start = vec![0x00, 0x41]; // no locals; i32.const
+    sleb(depth, &mut start);
+    start.extend([0x10, 0x00, 0x0b]); // call f
+
+    let mut code = vec![0x02];
+    for body in [&f, &start] {
+        leb(body.len() as u32, &mut code);
+        code.extend(body);
+    }
+    let mut module = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+        0x01, 0x08, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, // types
+        0x03, 0x03, 0x02, 0x00, 0x01, // funcs
+        0x07, 0x0a, 0x01, 0x06, b'_', b's', b't', b'a', b'r', b't', 0x00, 0x01, // export
+        0x0a, // code section
+    ];
+    leb(code.len() as u32, &mut module);
+    module.extend(code);
+    module
+}
+
+/// Unsigned LEB128.
+fn leb(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Signed LEB128.
+fn sleb(mut v: i32, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        let sign_clear = byte & 0x40 == 0;
+        if (v == 0 && sign_clear) || (v == -1 && !sign_clear) {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
 fn default_kernel() -> PathBuf {
     workspace_root().join(KERNEL_ELF_REL)
 }
@@ -364,6 +534,31 @@ fn boot_capture(kernel: &Path, wallclock: Duration, extra_args: &[&str]) -> Stri
 /// Markers the kernel emits during a Phase-0 boot. Tests assert their
 /// presence/absence to verify the kernel survived an adversarial input.
 pub mod markers {
+    /// `kernel/src/main.rs::report_heap` (`sec-probes` kernels only):
+    /// the kernel heap cursor before any probe ran.
+    pub const HEAP_BEFORE_PROBES: &str = "before probes";
+
+    /// As [`HEAP_BEFORE_PROBES`], after the scheduler ran out of
+    /// tenants.
+    pub const HEAP_AFTER_PROBES: &str = "after probes";
+
+    /// The kernel heap cursor a `sec-probes` kernel printed at `when`
+    /// ([`HEAP_BEFORE_PROBES`] or [`HEAP_AFTER_PROBES`]), or `None` if
+    /// that line is missing or malformed.
+    ///
+    /// ```
+    /// use wari_security_tests::markers::{heap_cursor, HEAP_AFTER_PROBES};
+    /// let text = "[heap] after probes: cursor=0x41200000 end=0x42000000\r\n";
+    /// assert_eq!(heap_cursor(text, HEAP_AFTER_PROBES), Some(0x4120_0000));
+    /// assert_eq!(heap_cursor("[heap] after probes: cursor=zz", HEAP_AFTER_PROBES), None);
+    /// ```
+    pub fn heap_cursor(text: &str, when: &str) -> Option<u64> {
+        let prefix = format!("[heap] {when}: cursor=0x");
+        let rest = &text[text.find(&prefix)? + prefix.len()..];
+        let digits = rest.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+        u64::from_str_radix(digits, 16).ok()
+    }
+
     /// `kernel/src/umode.rs`: the well-behaved U-mode stub made its
     /// `ecall`, got the right answer back and exited 0 (ADR-004 step 1).
     pub const UMODE_STUB_OK: &str = "[umode] stub: echo ecall returned, exit 0";
