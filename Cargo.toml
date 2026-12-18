@@ -39,6 +39,7 @@ members = [
     "apps/hog",
     "apps/sockleak",
     "apps/ipcflood",
+    "apps/capchain",
     "drivers/uart",
     "drivers/net",
     "tests/integration",
