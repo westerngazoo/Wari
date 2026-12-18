@@ -245,7 +245,8 @@ pub fn cap_mint_impl(
         if parent.is_empty() {
             return E_INVAL;
         }
-        if !cs[proc_id as usize].get(target_slot).is_empty() {
+        // Occupied, or retired by a saturated generation (INV-17).
+        if !cs[proc_id as usize].accepts_a_cap(target_slot) {
             return E_INVAL;
         }
         let gen = cs[proc_id as usize].generation(parent_slot);
@@ -1007,8 +1008,10 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
             crate::kdebug!(net, "-> E_PERM (no WRITE)");
             return E_PERM;
         }
-        if !cs[proc_id as usize].get(slot_for_cap).is_empty() {
-            crate::kdebug!(net, "-> E_PERM (target slot occupied)");
+        // Occupied, or retired by a saturated generation (INV-17):
+        // refuse before a socket is created in the driver.
+        if !cs[proc_id as usize].accepts_a_cap(slot_for_cap) {
+            crate::kdebug!(net, "-> E_PERM (target slot occupied or retired)");
             return E_PERM;
         }
         let gen = cs[proc_id as usize].generation(SLOT_NET);
