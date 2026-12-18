@@ -12,10 +12,12 @@
 //!    the whole chain in one host call and leave the kernel-installed
 //!    cap it was derived from alone. A revoke that recursed per level,
 //!    or stopped early, shows here.
-//! 2. **Send with no receiver.** Every instance then `ipc_send`s on
-//!    the shared Endpoint and none receives. The senders must park
-//!    without holding the hart; the kernel must notice it has nothing
-//!    left to run rather than spin.
+//! 2. **Send with no receiver.** The attacker instance
+//!    ([`ATTACKER_PROC`]) then `ipc_send`s on the shared Endpoint and
+//!    nobody receives. It must park without holding the hart, and the
+//!    kernel must notice it has nothing left to run rather than spin.
+//!    The other instance exits 0 after its revoke: the well-behaved
+//!    peer that has to get through the attack.
 //!
 //! Skeleton shared with `apps/sockleak` and `apps/ipcflood` (panic
 //! handler, WASI imports, manifest): duplicated on purpose, each probe
@@ -52,6 +54,8 @@ mod wasi {
         /// Send the 40-byte message at `msg_ptr` over the Endpoint cap
         /// at `slot`; returns once a receiver took it.
         pub fn ipc_send(slot: u32, msg_ptr: u32) -> i32;
+        /// The caller's proc id.
+        pub fn proc_self() -> i32;
     }
 
     /// WASI Preview 1 `iovec` — `(buf, buf_len)`.
@@ -73,6 +77,10 @@ const FIRST_CHAIN_SLOT: u32 = 8;
 /// One past the last slot of a CSpace (`wari_cap::CSPACE_SLOTS`).
 const CSPACE_SLOTS: u32 = 256;
 
+/// Proc id of the instance that ends by sending with no receiver
+/// (`cap::boot::PROC_ID_TIER1_HELLO`). The other one exits 0.
+const ATTACKER_PROC: i32 = 2;
+
 /// Bytes in an IPC message: badge (8) and four words.
 const MSG_BYTES: usize = 40;
 
@@ -88,6 +96,7 @@ const CHAIN_FULL: &[u8] = b"[capchain] chain derived down to the last slot\r\n";
 const CHAIN_SHORT: &[u8] = b"[capchain] chain stopped before the last slot\r\n";
 const REVOKE_OK: &[u8] = b"[capchain] revoke took the whole chain and kept its root\r\n";
 const REVOKE_BAD: &[u8] = b"[capchain] REVOKE WRONG: chain cap left or root gone\r\n";
+const PEER_DONE: &[u8] = b"[capchain] peer done\r\n";
 const SENDING: &[u8] = b"[capchain] sending with no receiver\r\n";
 const SEND_RETURNED: &[u8] = b"[capchain] SEND RETURNED with nobody receiving\r\n";
 
@@ -126,7 +135,8 @@ pub extern "C" fn _start() -> ! {
         parent = slot;
         last = slot;
     }
-    print(if last == CSPACE_SLOTS - 1 {
+    let chain_held = (FIRST_CHAIN_SLOT..CSPACE_SLOTS).all(holds);
+    print(if last == CSPACE_SLOTS - 1 && chain_held {
         CHAIN_FULL
     } else {
         CHAIN_SHORT
@@ -135,12 +145,19 @@ pub extern "C" fn _start() -> ! {
     // 2. Revoke the head: the chain goes, the root stays.
     // SAFETY: extern host fn; the kernel cap-checks the slot.
     let revoked = unsafe { wasi::cap_revoke(FIRST_CHAIN_SLOT) } == 0;
-    let chain_gone = !holds(FIRST_CHAIN_SLOT) && !holds(last);
+    let chain_gone = !(FIRST_CHAIN_SLOT..CSPACE_SLOTS).any(holds);
     print(if revoked && chain_gone && holds(SLOT_IPC) {
         REVOKE_OK
     } else {
         REVOKE_BAD
     });
+
+    // SAFETY: extern host fn; no arguments.
+    if unsafe { wasi::proc_self() } != ATTACKER_PROC {
+        print(PEER_DONE);
+        // SAFETY: extern host fn; terminates this instance.
+        unsafe { wasi::proc_exit(0) }
+    }
 
     // 3. Send where nobody receives. Not expected to return.
     print(SENDING);
@@ -160,9 +177,9 @@ pub extern "C" fn _start() -> ! {
 // probe is only ever baked raw into a `sec-probes` kernel.
 #[link_section = "wari_driver_manifest"]
 #[used]
-static WARI_MANIFEST: [u8; wari_driver_iface::manifest_size(1, 6)] = {
-    use wari_driver_iface::FuncSig::{U32Unit, U32x4I32, U32xU32I32, UnitUnit, U32I32};
-    wari_driver_iface::build_manifest::<{ wari_driver_iface::manifest_size(1, 6) }>(
+static WARI_MANIFEST: [u8; wari_driver_iface::manifest_size(1, 7)] = {
+    use wari_driver_iface::FuncSig::{U32Unit, U32x4I32, U32xU32I32, UnitI32, UnitUnit, U32I32};
+    wari_driver_iface::build_manifest::<{ wari_driver_iface::manifest_size(1, 7) }>(
         wari_driver_iface::DriverKind::Tier1App,
         &[(b"_start", UnitUnit)],
         &[
@@ -172,6 +189,7 @@ static WARI_MANIFEST: [u8; wari_driver_iface::manifest_size(1, 6)] = {
             (b"wari", b"cap_revoke", U32I32),
             (b"wari", b"cap_lookup", U32xU32I32),
             (b"wari", b"ipc_send", U32xU32I32),
+            (b"wari", b"proc_self", UnitI32),
         ],
     )
 };

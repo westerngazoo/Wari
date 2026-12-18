@@ -6,11 +6,14 @@
 //! ## What this test verifies
 //!
 //! Two tenants run [`recursion_bomb`]: one self-calling function with
-//! 500 locals, 66 bytes of wasm in all. wasmi traps each with
-//! `StackOverflow` and the kernel reports a runtime trap for both, so
-//! the attack is contained in the sense the other tests in this
+//! 500 locals, 66 bytes of wasm in all. wasmi traps each and the
+//! kernel reports a runtime trap for both (that the trap is
+//! `StackOverflow` is pinned on the host, in `wasmi_stack_growth.rs`),
+//! so the attack is contained in the sense the other tests in this
 //! directory mean: no panic, the scheduler runs out of tenants and the
-//! kernel idles.
+//! kernel idles. Both slots run the attack, so the only peer shown to
+//! survive a bomb is the second bomb; a well-behaved tenant next to
+//! one is not part of this test.
 //!
 //! The second assertion is about the price. wasmi grows its value
 //! stack on the kernel heap on the way to the trap
@@ -18,10 +21,10 @@
 //! kernel heap does not take blocks of that size back. The test reads
 //! the heap cursor before and after the probes and compares it with a
 //! control run of a module that does nothing. Today a bomb costs
-//! about 4 MiB that the kernel never recovers; [`MAX_COST_PER_BOMB`]
-//! pins that as a ceiling so it cannot get worse unnoticed, and is to
-//! be lowered by whoever bounds the engine's stack or makes the heap
-//! reclaim it.
+//! about 4 MiB that the kernel never recovers: that is a defect,
+//! tracked as PM-123. [`MAX_COST_PER_BOMB`] pins it as a ceiling so it
+//! cannot get worse unnoticed; the fix for PM-123 lowers the ceiling
+//! to what a tenant is allowed to cost.
 //!
 //! Attack class: resource exhaustion through the interpreter's own
 //! bookkeeping (Stack Clash, CVE-2017-1000364; Wasmtime
@@ -62,8 +65,8 @@ fn heap_taken(text: &str) -> u64 {
     let before = markers::heap_cursor(text, markers::HEAP_BEFORE_PROBES);
     let after = markers::heap_cursor(text, markers::HEAP_AFTER_PROBES);
     match (before, after) {
-        (Some(before), Some(after)) => after - before,
-        _ => panic!("no heap cursor lines; did the scheduler return?\n{text}"),
+        (Some(before), Some(after)) if after >= before => after - before,
+        _ => panic!("no usable heap cursor lines; did the scheduler return?\n{text}"),
     }
 }
 
@@ -91,7 +94,11 @@ fn a_recursion_bomb_is_faulted_and_its_heap_cost_is_bounded() {
     assert!(!text.contains("panicked at"), "rust panic:\n{text}");
 
     // The price.
-    let per_bomb = (heap_taken(&text) - idle_taken) / PROBES;
+    let taken = heap_taken(&text);
+    let per_bomb = taken
+        .checked_sub(idle_taken)
+        .unwrap_or_else(|| panic!("bombs took {taken} B, an idle module {idle_taken} B"))
+        / PROBES;
     assert!(
         per_bomb >= MIN_COST_PER_BOMB,
         "a bomb cost {per_bomb} B: it never reached the engine's stack",

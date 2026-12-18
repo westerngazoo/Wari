@@ -70,9 +70,11 @@ pub fn boot_kernel_capture_at(kernel: &Path, wallclock: Duration) -> String {
 /// dev-signed drivers) plus `sec-probes`.
 const PROBE_KERNEL_FEATURES: &str = "qemu,dev-keys,sec-probes";
 
-/// Serializes probe-kernel builds: every probe compiles into the same
-/// target directory and the ELF is copied out before the next build
-/// replaces it.
+/// Serializes probe-kernel builds inside one test binary: every probe
+/// compiles into the same target directory and the ELF is copied out
+/// before the next build replaces it. Across test binaries nothing
+/// serializes the copy; `cargo test` runs them one at a time, which is
+/// how `make test-security` runs this crate.
 static PROBE_BUILD: Mutex<()> = Mutex::new(());
 
 /// Build a kernel whose two demo tenant slots run `wasm` and nothing

@@ -262,6 +262,8 @@ clippy:
 clippy-kernel: sign-uart-driver sign-net-driver sign-apps
 	cd kernel && WARI_BUILD=$(NEXT_BUILD) \
 	  cargo clippy --release --features qemu,dev-keys --no-default-features -- -D warnings
+	cd kernel && WARI_BUILD=$(NEXT_BUILD) WARI_SEC_PROBE_WASM=$(CURDIR)/build/apps/hello.wasm \
+	  cargo clippy --release --features qemu,dev-keys,sec-probes --no-default-features -- -D warnings
 
 fmt:
 	cargo fmt --all --check

@@ -15,7 +15,8 @@
 //! fuel (a step's budget is `wari_sched::TIER1_FUEL_PER_STEP`,
 //! 10 000 000). The kernel heap serves requests of that size from an
 //! arena that takes nothing back, so that memory is the tenant's to
-//! spend and nobody's to recover.
+//! spend and nobody's to recover (PM-123; `recursion_bomb.rs` shows it
+//! in the kernel).
 //!
 //! Attack class: resource exhaustion through the interpreter's own
 //! bookkeeping (Stack Clash, CVE-2017-1000364, is the Linux instance;
