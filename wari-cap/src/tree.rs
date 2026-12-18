@@ -87,7 +87,7 @@ fn link_mut(cs: &mut [CSpace; MAX_PROCS], r: SlotRef) -> &mut Link {
 }
 
 /// The slot a `CapId` names, or `None` for `CapId::ROOT`. The
-/// generation is dropped: callers use this only on parent references
+/// generation and the epoch are dropped: callers use this only on parent references
 /// the tree keeps current.
 pub(crate) fn slot_of(id: CapId) -> Option<SlotRef> {
     if id.is_root() {
@@ -193,8 +193,8 @@ pub(crate) fn hand_children_up(cs: &mut [CSpace; MAX_PROCS], node: SlotRef) {
 /// first violation found.
 ///
 /// 1. An empty slot has no links.
-/// 2. A non-root cap's parent slot is occupied at the generation the
-///    cap records (no orphan, INV-17).
+/// 2. A non-root cap's parent slot is occupied at the generation and
+///    epoch the cap records (no orphan, INV-17).
 /// 3. Every child list is doubly linked consistently, starts with a
 ///    NIL `prev`, and every member names the list's owner as parent.
 /// 4. Every non-root cap appears in its parent's child list (exactly
@@ -223,8 +223,7 @@ pub(crate) fn check(cs: &[CSpace; MAX_PROCS]) -> Result<(), &'static str> {
                 }
                 let parent = cs[ps.proc_id() as usize].slots[ps.slot() as usize];
                 if parent.is_empty()
-                    || cs[ps.proc_id() as usize].generations[ps.slot() as usize]
-                        != cap.parent.generation()
+                    || cs[ps.proc_id() as usize].cap_id(ps.proc_id(), ps.slot()) != cap.parent
                 {
                     return Err("orphan: parent slot empty or re-occupied");
                 }
@@ -287,6 +286,6 @@ mod tests {
     #[test]
     fn slot_of_root_is_none() {
         assert_eq!(slot_of(CapId::ROOT), None);
-        assert_eq!(slot_of(CapId::new(3, 9, 7)), Some(SlotRef::new(3, 9)));
+        assert_eq!(slot_of(CapId::new(3, 9, 7, 0)), Some(SlotRef::new(3, 9)));
     }
 }

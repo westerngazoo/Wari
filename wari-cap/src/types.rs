@@ -32,9 +32,8 @@
 //! ```text
 //!   offset  size  field
 //!   ──────  ────  ─────────────
-//!   0       4     badge
-//!   4       4     parent     (CapId, wraps u32)
-//!   8       4     generation
+//!   0       8     parent     (CapId, wraps u64)
+//!   8       4     badge
 //!   12      2     pool_index
 //!   14      1     kind       (ObjectKind, repr(u8))
 //!   15      1     rights
@@ -113,7 +112,8 @@ pub enum ObjectKind {
 
 /// Globally-unique reference to a CSpace slot.
 ///
-/// Encoding: `(generation: u16) << 16 | (proc_id: u8) << 8 | (slot: u8)`.
+/// Encoding: `(epoch: u32) << 32 | (generation: u16) << 16 |
+/// (proc_id: u8) << 8 | (slot: u8)`.
 ///
 /// The 16-bit generation counter protects against ABA when a slot is
 /// freed and re-occupied (INV-17): a child cap whose `parent` field
@@ -123,32 +123,46 @@ pub enum ObjectKind {
 /// first (`revoke::delete`, PM-88), so a well-formed tree has no such
 /// stale references.
 ///
-/// `CapId::ROOT` (= `u32::MAX`) marks caps with no parent: the ones
+/// The epoch is the same protection one level up: it counts the
+/// processes that have owned `proc_id`'s CSpace
+/// ([`crate::cspace::CSpace::epoch`]). A reference taken under one
+/// owner never matches a cap of the next, whatever the slot and its
+/// generation — which is what lets a recycled CSpace start its slot
+/// generations at 0 again. Prior art: the *allocation count* EROS
+/// keeps on every object and copies into the capabilities that name it
+/// (Shapiro, Smith and Farber, SOSP '99); here the object is the
+/// CSpace.
+///
+/// `CapId::ROOT` (= `u64::MAX`) marks caps with no parent: the ones
 /// the kernel installs at boot or for a new process, and — since PM-88
 /// — the children of a root that was deleted, which `revoke::delete`
 /// promotes to roots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapId(pub u32);
+pub struct CapId(pub u64);
 
 impl CapId {
     /// Sentinel for original kernel-issued caps with no parent.
-    pub const ROOT: CapId = CapId(u32::MAX);
+    pub const ROOT: CapId = CapId(u64::MAX);
 
-    /// Construct a `CapId` from its three components.
+    /// Construct a `CapId` from its four components. To name the cap
+    /// a slot holds now, use [`crate::cspace::CSpace::cap_id`], which
+    /// reads the generation and the epoch for you.
     ///
     /// # Contract
     /// `proc_id` must be `< MAX_PROCS` and `slot` must be `<
     /// CSPACE_SLOTS`; callers in `cap::*` enforce these bounds
     /// before calling. This constructor itself is total — invalid
     /// inputs simply produce a `CapId` that no real cap will match.
-    pub const fn new(proc_id: u8, slot: u8, generation: u16) -> Self {
-        let val: u32 = ((generation as u32) << 16) | ((proc_id as u32) << 8) | (slot as u32);
-        // ROOT collides if every component is max. No real (proc,
-        // slot, gen) hits this because gen is incremented per slot
-        // reuse and saturates well below u16::MAX in practice — but
-        // we keep the assert to surface the corner case if it ever
-        // does.
-        debug_assert!(val != u32::MAX, "CapId collides with ROOT sentinel");
+    pub const fn new(proc_id: u8, slot: u8, generation: u16, epoch: u32) -> Self {
+        let val: u64 = ((epoch as u64) << 32)
+            | ((generation as u64) << 16)
+            | ((proc_id as u64) << 8)
+            | (slot as u64);
+        // ROOT needs every component at its maximum. A CSpace's epoch
+        // stops at `EPOCH_RETIRED` (24 bits), far below `u32::MAX`, so
+        // no real cap hits this; the assert surfaces a caller that
+        // builds one by hand.
+        debug_assert!(val != u64::MAX, "CapId collides with ROOT sentinel");
         CapId(val)
     }
 
@@ -167,9 +181,15 @@ impl CapId {
         ((self.0 >> 16) & 0xFFFF) as u16
     }
 
+    /// Epoch of the owning CSpace encoded in this CapId. Undefined
+    /// for `ROOT`.
+    pub const fn epoch(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
     /// `true` if this CapId is the root sentinel.
     pub const fn is_root(self) -> bool {
-        self.0 == u32::MAX
+        self.0 == u64::MAX
     }
 }
 
@@ -210,18 +230,14 @@ pub const CAP_RIGHTS_PHASE_1B_MASK: u8 =
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cap {
+    /// Parent cap reference. `CapId::ROOT` for caps with no parent
+    /// (kernel-installed, or promoted when their root was deleted).
+    pub parent: CapId,
     /// Badge: an identity the kernel stamps on a grant — a caller id on
     /// an Endpoint, the tenant's proc id on a Net cap. Zero for every
     /// other kind. Once non-zero it is inherited, never changed
     /// ([`Cap::derive`]).
     pub badge: u32,
-    /// Parent cap reference. `CapId::ROOT` for caps with no parent
-    /// (kernel-installed, or promoted when their root was deleted).
-    pub parent: CapId,
-    /// Generation counter copied from the holder slot at mint time.
-    /// Used to detect orphaned children when a parent slot has been
-    /// freed and reused (INV-17).
-    pub generation: u32,
     /// Index into the per-kind kernel object pool. `u16::MAX` for
     /// `Empty` caps (no pool reference).
     pub pool_index: u16,
@@ -238,7 +254,6 @@ impl Cap {
         Self {
             badge: 0,
             parent: CapId::ROOT, // empty caps have no parent
-            generation: 0,
             pool_index: u16::MAX,
             kind: ObjectKind::Empty,
             rights: 0,
@@ -278,11 +293,6 @@ impl Cap {
     ///   if `requested_rights` sets any reserved (Phase 2+) bit.
     /// - `KernelError::PermissionDenied` if rights monotonicity is
     ///   violated (INV-10).
-    ///
-    /// The new child is returned with `generation = 0`; the calling
-    /// mint operation overwrites this with the target slot's current
-    /// generation just before placement (so children carry the slot
-    /// generation they were minted into, supporting INV-17).
     pub fn derive(
         parent: &Cap,
         parent_id: CapId,
@@ -310,9 +320,8 @@ impl Cap {
                 0
             },
             parent: parent_id,
-            generation: 0, // overwritten by the mint syscall before placement
             pool_index: parent.pool_index, // INV-16
-            kind: parent.kind, // INV-16
+            kind: parent.kind,             // INV-16
             rights: requested_rights,
         })
     }
@@ -330,7 +339,6 @@ mod tests {
         Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 1,
             pool_index: 7,
             kind,
             rights,
@@ -348,8 +356,8 @@ mod tests {
     }
 
     #[test]
-    fn capid_is_4_bytes() {
-        assert_eq!(core::mem::size_of::<CapId>(), 4);
+    fn capid_is_8_bytes() {
+        assert_eq!(core::mem::size_of::<CapId>(), 8);
     }
 
     #[test]
@@ -380,10 +388,11 @@ mod tests {
 
     #[test]
     fn capid_round_trips() {
-        let id = CapId::new(7, 42, 1234);
+        let id = CapId::new(7, 42, 1234, 0x00AB_CDEF);
         assert_eq!(id.proc_id(), 7);
         assert_eq!(id.slot(), 42);
         assert_eq!(id.generation(), 1234);
+        assert_eq!(id.epoch(), 0x00AB_CDEF);
         assert!(!id.is_root());
     }
 
@@ -394,7 +403,7 @@ mod tests {
 
     #[test]
     fn capid_zero_is_not_root() {
-        let id = CapId::new(0, 0, 0);
+        let id = CapId::new(0, 0, 0, 0);
         assert!(!id.is_root());
     }
 
@@ -406,7 +415,7 @@ mod tests {
             ObjectKind::Endpoint,
             CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT,
         );
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let child = Cap::derive(&parent, parent_id, CAP_RIGHT_READ | CAP_RIGHT_WRITE, 0).unwrap();
         assert_eq!(child.rights, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
         assert_eq!(child.kind, ObjectKind::Endpoint);
@@ -417,7 +426,7 @@ mod tests {
     #[test]
     fn derive_with_equal_rights_succeeds() {
         let parent = parent_with(ObjectKind::Endpoint, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let child = Cap::derive(&parent, parent_id, CAP_RIGHT_READ | CAP_RIGHT_WRITE, 0).unwrap();
         assert_eq!(child.rights, parent.rights);
     }
@@ -426,7 +435,7 @@ mod tests {
     fn derive_with_superset_rights_rejected() {
         // Parent has READ only; child requests READ+WRITE.
         let parent = parent_with(ObjectKind::Endpoint, CAP_RIGHT_READ);
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let result = Cap::derive(&parent, parent_id, CAP_RIGHT_READ | CAP_RIGHT_WRITE, 0);
         assert_eq!(result, Err(KernelError::PermissionDenied));
     }
@@ -435,7 +444,7 @@ mod tests {
     fn derive_with_disjoint_rights_rejected() {
         // Parent has READ; child requests WRITE.
         let parent = parent_with(ObjectKind::Endpoint, CAP_RIGHT_READ);
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let result = Cap::derive(&parent, parent_id, CAP_RIGHT_WRITE, 0);
         assert_eq!(result, Err(KernelError::PermissionDenied));
     }
@@ -451,7 +460,7 @@ mod tests {
             ObjectKind::Frame,
         ] {
             let parent = parent_with(kind, CAP_RIGHT_READ);
-            let parent_id = CapId::new(0, 1, 1);
+            let parent_id = CapId::new(0, 1, 1, 0);
             let child = Cap::derive(&parent, parent_id, CAP_RIGHT_READ, 0).unwrap();
             assert_eq!(child.kind, kind);
         }
@@ -461,7 +470,7 @@ mod tests {
     fn derive_preserves_pool_index() {
         let mut parent = parent_with(ObjectKind::Endpoint, CAP_RIGHT_READ);
         parent.pool_index = 31337;
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let child = Cap::derive(&parent, parent_id, CAP_RIGHT_READ, 0).unwrap();
         assert_eq!(child.pool_index, 31337);
     }
@@ -471,7 +480,7 @@ mod tests {
     #[test]
     fn derive_from_empty_parent_rejected() {
         let parent = Cap::empty();
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let result = Cap::derive(&parent, parent_id, 0, 0);
         assert_eq!(result, Err(KernelError::InvalidArgument));
     }
@@ -479,7 +488,7 @@ mod tests {
     #[test]
     fn derive_with_reserved_bits_rejected() {
         let parent = parent_with(ObjectKind::Endpoint, 0xFF); // all bits set
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         // Bit 4 is reserved; cannot be requested in Phase 1b.
         let result = Cap::derive(&parent, parent_id, 1 << 4, 0);
         assert_eq!(result, Err(KernelError::InvalidArgument));
@@ -490,7 +499,7 @@ mod tests {
     #[test]
     fn derive_endpoint_carries_badge() {
         let parent = parent_with(ObjectKind::Endpoint, CAP_RIGHT_WRITE);
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let child = Cap::derive(&parent, parent_id, CAP_RIGHT_WRITE, 0xCAFEBABE).unwrap();
         assert_eq!(child.badge, 0xCAFEBABE);
     }
@@ -498,7 +507,7 @@ mod tests {
     #[test]
     fn derive_net_carries_badge() {
         let parent = parent_with(ObjectKind::Net, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
-        let child = Cap::derive(&parent, CapId::new(0, 2, 0), CAP_RIGHT_READ, 7).unwrap();
+        let child = Cap::derive(&parent, CapId::new(0, 2, 0, 0), CAP_RIGHT_READ, 7).unwrap();
         assert_eq!(child.badge, 7);
     }
 
@@ -510,9 +519,9 @@ mod tests {
         for kind in [ObjectKind::Net, ObjectKind::Endpoint] {
             let mut parent = parent_with(kind, CAP_RIGHT_READ | CAP_RIGHT_WRITE);
             parent.badge = 5;
-            let forged = Cap::derive(&parent, CapId::new(5, 2, 0), CAP_RIGHT_READ, 9).unwrap();
+            let forged = Cap::derive(&parent, CapId::new(5, 2, 0, 0), CAP_RIGHT_READ, 9).unwrap();
             assert_eq!(forged.badge, 5);
-            let plain = Cap::derive(&parent, CapId::new(5, 2, 0), CAP_RIGHT_READ, 0).unwrap();
+            let plain = Cap::derive(&parent, CapId::new(5, 2, 0, 0), CAP_RIGHT_READ, 0).unwrap();
             assert_eq!(plain.badge, 5);
         }
     }
@@ -521,7 +530,7 @@ mod tests {
     fn derive_non_endpoint_drops_badge() {
         // Frame caps don't carry badges; the badge arg is silently zeroed.
         let parent = parent_with(ObjectKind::Frame, CAP_RIGHT_READ);
-        let parent_id = CapId::new(0, 1, 1);
+        let parent_id = CapId::new(0, 1, 1, 0);
         let child = Cap::derive(&parent, parent_id, CAP_RIGHT_READ, 0xCAFEBABE).unwrap();
         assert_eq!(child.badge, 0);
     }

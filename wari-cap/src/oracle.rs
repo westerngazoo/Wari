@@ -62,10 +62,8 @@ impl RevokeSet {
 /// live) with the slot's generation. No links. It does not know about
 /// retired slots (`GENERATION_RETIRED`): the sequences are far too
 /// short to saturate a counter, and the unit tests cover the refusal.
-pub(crate) fn insert(cs: &mut [CSpace; MAX_PROCS], proc_id: u8, slot: u8, mut cap: Cap) {
-    let space = &mut cs[proc_id as usize];
-    cap.generation = space.generations[slot as usize] as u32;
-    space.slots[slot as usize] = cap;
+pub(crate) fn insert(cs: &mut [CSpace; MAX_PROCS], proc_id: u8, slot: u8, cap: Cap) {
+    cs[proc_id as usize].slots[slot as usize] = cap;
 }
 
 /// PM-88's delete: re-parent by a full scan, then clear.
@@ -75,6 +73,7 @@ pub(crate) fn delete(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, proc
         proc_id,
         slot,
         cs[proc_id as usize].generations[slot as usize],
+        cs[proc_id as usize].epoch,
     );
     for space in cs.iter_mut() {
         for cap in space.slots.iter_mut() {
@@ -132,14 +131,19 @@ fn discover(cs: &[CSpace; MAX_PROCS], set: &mut RevokeSet) {
                 if cap.is_empty() || cap.parent.is_root() {
                     continue;
                 }
-                let (pp, ps, pg) = (
+                let (pp, ps, pg, pe) = (
                     cap.parent.proc_id(),
                     cap.parent.slot(),
                     cap.parent.generation(),
+                    cap.parent.epoch(),
                 );
                 // INV-17 anti-ABA: only a parent reference at the
-                // slot's current generation counts.
-                if set.contains(pp, ps) && cs[pp as usize].generations[ps as usize] == pg {
+                // slot's current generation, under the CSpace's
+                // current owner, counts.
+                if set.contains(pp, ps)
+                    && cs[pp as usize].generations[ps as usize] == pg
+                    && cs[pp as usize].epoch == pe
+                {
                     set.add(p, s);
                     changed = true;
                 }
@@ -268,8 +272,7 @@ mod tests {
                     a.parent == b.parent
                         && a.kind == b.kind
                         && a.pool_index == b.pool_index
-                        && a.rights == b.rights
-                        && a.generation == b.generation,
+                        && a.rights == b.rights,
                     "seed {seed} step {step}: slot ({p},{s}) differs: {a:?} vs {b:?}"
                 );
                 assert_eq!(
@@ -278,6 +281,10 @@ mod tests {
                     "seed {seed} step {step}: generation of ({p},{s})"
                 );
             }
+            assert_eq!(
+                linked.cs[p as usize].epoch, oracle.cs[p as usize].epoch,
+                "seed {seed} step {step}: epoch of proc {p}"
+            );
         }
         for i in 0..ENDPOINT_POOL_CAPACITY as u16 {
             assert_eq!(
@@ -297,6 +304,7 @@ mod tests {
         root_deletes_with_children: u32,
         refused_inserts: u32,
         teardowns_reaching_other_cspaces: u32,
+        recycles: u32,
     }
 
     fn occupied_count(w: &World) -> usize {
@@ -313,7 +321,7 @@ mod tests {
 
     /// The caps whose parent is `(p, s)`, and whether any is in another CSpace.
     fn children_of(w: &World, p: u8, s: u8) -> (usize, bool) {
-        let id = CapId::new(p, s, w.cs[p as usize].generation(s));
+        let id = w.cs[p as usize].cap_id(p, s);
         let mut n = 0;
         let mut cross = false;
         for &cp in &PROCS {
@@ -348,7 +356,6 @@ mod tests {
                 let cap = Cap {
                     badge: 0,
                     parent: CapId::ROOT,
-                    generation: 0,
                     pool_index: a,
                     kind: ObjectKind::Endpoint,
                     rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT,
@@ -366,7 +373,7 @@ mod tests {
                 let cap = if rng.below(4) == 0 {
                     src
                 } else {
-                    let id = CapId::new(p, s, linked.cs[p as usize].generations[s as usize]);
+                    let id = linked.cs[p as usize].cap_id(p, s);
                     Cap::derive(&src, id, CAP_RIGHT_READ, 0).unwrap()
                 };
                 if !linked.cs[tp as usize].slots[ts as usize].is_empty() {
@@ -410,6 +417,15 @@ mod tests {
                     .all(|i| linked.cs[p as usize].generations[i] >= generations[i]));
                 seen.teardowns_reaching_other_cspaces +=
                     u32::from(before - occupied_count(linked) > own);
+                // Half the time the proc id goes to a new process. The
+                // oracle's version of that is spelled out here: a new
+                // epoch and the generations back at 0.
+                if rng.below(2) == 0 {
+                    revoke::reset_isolated(&mut linked.cs, p).unwrap();
+                    oracle.cs[p as usize].generations = [0; CSPACE_SLOTS];
+                    oracle.cs[p as usize].epoch += 1;
+                    seen.recycles += 1;
+                }
             }
         }
     }
@@ -442,13 +458,15 @@ mod tests {
         }
         // Each interesting shape must occur often, not just once.
         eprintln!(
-            "deep revokes {}, cross-CSpace deletes {}, root deletes with children {}, refused inserts {}, teardowns reaching other CSpaces {}",
+            "deep revokes {}, cross-CSpace deletes {}, root deletes with children {}, refused inserts {}, teardowns reaching other CSpaces {}, recycles {}",
             seen.deep_revokes,
             seen.cross_cspace_deletes,
             seen.root_deletes_with_children,
             seen.refused_inserts,
-            seen.teardowns_reaching_other_cspaces
+            seen.teardowns_reaching_other_cspaces,
+            seen.recycles
         );
+        assert!(seen.recycles > 1_000, "recycles: {}", seen.recycles);
         assert!(
             seen.deep_revokes > 1_000,
             "deep revokes: {}",

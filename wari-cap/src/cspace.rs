@@ -14,14 +14,14 @@
 //!   0       4096       slots: [Cap; 256]
 //!   4096    512        generations: [u16; 256]
 //!   4608    1536       links: [Link; 256]   (derivation tree, ADR-006)
+//!   6144    4          epoch: u32           (owners so far, INV-17)
+//!   6148    4          padding (alignment of `Cap`)
 //! ```
 //!
-//! Total: 6 144 bytes. Allocated in a single 8 KiB page from the
-//! kernel page allocator at process spawn (PR 2 work). The
-//! generations array is a small extension on top of the slot array;
-//! Phase 2+ may pack it into the `Cap.generation` field and free
-//! the separate array, but for now the explicit storage makes the
-//! revocation walk's slot-vs-cap-generation comparison obvious.
+//! Total: 6 152 bytes. The generations live here and nowhere else: a
+//! cap does not carry a copy of its slot's generation, and a reference
+//! to a cap ([`CapId`]) is built from this table
+//! ([`CSpace::cap_id`]).
 //!
 //! ## Why a flat single-level CSpace
 //!
@@ -50,7 +50,7 @@
 use wari_error::KernelError;
 
 use crate::tree::Link;
-use crate::types::{Cap, ObjectKind};
+use crate::types::{Cap, CapId, ObjectKind};
 
 /// Number of slots in a CSpace. Chosen so a CSpace's slot array
 /// fits in exactly one 4 KiB page (256 × 16 = 4 096 bytes).
@@ -77,6 +77,18 @@ pub const MAX_PROCS: usize = 16;
 /// 65 535 installs into one slot of one CSpace are needed to retire it.
 pub const GENERATION_RETIRED: u16 = u16::MAX;
 
+/// The epoch at which a CSpace is **retired**: it cannot be given to
+/// another process (`wari_cap::revoke::reset_isolated` refuses).
+///
+/// The same choice as [`GENERATION_RETIRED`], one level up: a counter
+/// that wrapped would let a reference from an old owner match a cap of
+/// a new one. The bound is 24 bits, not 32, because the kernel will
+/// stamp the same counter into IPC badges next to the 8-bit proc id
+/// (`badge = epoch << 8 | proc_id`), and a badge is a `u32`.
+///
+/// 16 777 215 processes must be given one proc id to retire it.
+pub const EPOCH_RETIRED: u32 = (1 << 24) - 1;
+
 /// Per-process capability table.
 ///
 /// Constructed at process spawn, emptied at process exit by
@@ -91,6 +103,10 @@ pub struct CSpace {
     /// Per-slot derivation links: first child and siblings
     /// (`crate::tree`, ADR-006). Written only by `crate::tree` (INV-33).
     pub(crate) links: [Link; CSPACE_SLOTS],
+    /// How many processes have owned this CSpace before the current
+    /// one. Part of every [`CapId`] that names one of its slots
+    /// (INV-17). Raised only by `wari_cap::revoke::reset_isolated`.
+    pub(crate) epoch: u32,
 }
 
 impl CSpace {
@@ -105,6 +121,7 @@ impl CSpace {
             slots: [Cap::empty(); CSPACE_SLOTS],
             generations: [0; CSPACE_SLOTS],
             links: [Link::NONE; CSPACE_SLOTS],
+            epoch: 0,
         }
     }
 
@@ -123,9 +140,8 @@ impl CSpace {
     ///
     /// # Contract
     ///
-    /// - **Postcondition on success**: the slot holds `cap` with its
-    ///   `generation` field set to the slot's current generation; the
-    ///   cap has no children and sits in no sibling list. The object's
+    /// - **Postcondition on success**: the slot holds `cap`; the cap
+    ///   has no children and sits in no sibling list. The object's
     ///   refcount is the caller's business, as for every install.
     /// - **Errors**: `InvalidArgument`, changing nothing, if the slot
     ///   is occupied, `cap` is empty, or `cap.parent` is not `ROOT`
@@ -138,17 +154,16 @@ impl CSpace {
     /// use wari_cap::cspace::CSpace;
     /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
     /// let mut cs = CSpace::new();
-    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT,
     ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
     /// assert!(cs.insert_root(4, cap).is_ok());
     /// assert!(cs.insert_root(4, cap).is_err()); // occupied
     /// ```
-    pub fn insert_root(&mut self, slot: u8, mut cap: Cap) -> Result<(), KernelError> {
+    pub fn insert_root(&mut self, slot: u8, cap: Cap) -> Result<(), KernelError> {
         let s = slot as usize;
         if cap.is_empty() || !cap.parent.is_root() || !self.accepts_a_cap(slot) {
             return Err(KernelError::InvalidArgument);
         }
-        cap.generation = self.generations[s] as u32;
         self.slots[s] = cap;
         Ok(())
     }
@@ -219,6 +234,50 @@ impl CSpace {
         }
     }
 
+    /// How many processes owned this CSpace before the current one.
+    ///
+    /// ```
+    /// use wari_cap::cspace::CSpace;
+    /// assert_eq!(CSpace::new().epoch(), 0);
+    /// ```
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    /// The reference that names the cap `slot` holds now, given that
+    /// this is the CSpace of `proc_id`: slot, its generation and this
+    /// CSpace's epoch. It stops matching as soon as the slot is emptied
+    /// or the CSpace is given to another process (INV-17).
+    ///
+    /// # Contract
+    ///
+    /// - **Precondition**: `self` is the CSpace of `proc_id`. The
+    ///   table does not know its own index, so a wrong `proc_id` gives
+    ///   a reference that names another CSpace's slot.
+    /// - **Errors / panics**: none; an out-of-range `slot` cannot be
+    ///   expressed.
+    ///
+    /// ```
+    /// use wari_cap::cspace::{CSpace, MAX_PROCS};
+    /// use wari_cap::revoke::{delete, insert};
+    /// use wari_cap::objects::ObjectPools;
+    /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+    /// let mut cs = [const { CSpace::new() }; MAX_PROCS];
+    /// let mut pools = ObjectPools::new();
+    /// let root = Cap { badge: 0, parent: CapId::ROOT,
+    ///                  pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+    /// insert(&mut cs, 3, 7, root).unwrap();
+    /// let id = cs[3].cap_id(3, 7);
+    /// assert_eq!((id.proc_id(), id.slot(), id.generation(), id.epoch()), (3, 7, 0, 0));
+    /// // Rejected use: once the slot is emptied the reference is stale.
+    /// delete(&mut cs, &mut pools, 3, 7).unwrap();
+    /// insert(&mut cs, 3, 7, root).unwrap();
+    /// assert_ne!(cs[3].cap_id(3, 7), id);
+    /// ```
+    pub fn cap_id(&self, proc_id: u8, slot: u8) -> CapId {
+        CapId::new(proc_id, slot, self.generations[slot as usize], self.epoch)
+    }
+
     /// `true` if a cap can be installed at `slot`: it is empty and not
     /// retired ([`GENERATION_RETIRED`]).
     ///
@@ -227,7 +286,7 @@ impl CSpace {
     /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
     /// let mut cs = CSpace::new();
     /// assert!(cs.accepts_a_cap(0));
-    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT,
     ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
     /// cs.insert_root(0, cap).unwrap();
     /// assert!(!cs.accepts_a_cap(0)); // occupied
@@ -239,15 +298,15 @@ impl CSpace {
 
     /// `true` if no slot holds a cap. Then no link anywhere names one
     /// of this CSpace's slots (INV-33: an empty slot has no links and
-    /// is in no list), so a new process can be given it as it stands,
-    /// generations included.
+    /// is in no list), so it can be given to a new process — through
+    /// `wari_cap::revoke::reset_isolated`, which starts a new epoch.
     ///
     /// ```
     /// use wari_cap::cspace::CSpace;
     /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
     /// let mut cs = CSpace::new();
     /// assert!(cs.is_vacant());
-    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT,
     ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
     /// cs.insert_root(9, cap).unwrap();
     /// assert!(!cs.is_vacant());
@@ -291,7 +350,6 @@ mod tests {
         Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 0,
             pool_index: 5,
             kind,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
@@ -308,8 +366,9 @@ mod tests {
 
     #[test]
     fn cspace_total_size_fits_two_pages() {
-        // 4096 (slots) + 512 (generations) + 1536 (links) = 6144.
-        assert!(core::mem::size_of::<CSpace>() <= 8192);
+        // 4096 (slots) + 512 (generations) + 1536 (links) + 4 (epoch)
+        // + 4 (padding) = 6152.
+        assert_eq!(core::mem::size_of::<CSpace>(), 6152);
     }
 
     // ---- new / default ----

@@ -64,9 +64,8 @@ host-testable — at `wari-cap/src/types.rs:198`:
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cap {
+    pub parent: CapId,       // derivation parent (slot, generation, epoch); CapId::ROOT for kernel mints
     pub badge: u32,          // Endpoint caller-id; 0 for other kinds
-    pub parent: CapId,       // derivation parent; CapId::ROOT for kernel mints
-    pub generation: u32,     // slot generation at mint time (anti-ABA)
     pub pool_index: u16,     // index into the per-kind object pool
     pub kind: ObjectKind,    // which kind of kernel object
     pub rights: u8,          // rights bitmap
@@ -119,8 +118,9 @@ conflating them opens a confused-deputy variant
 (`docs/cap-system-design.md` §3.4).
 
 `CapId` (`types.rs:118`) is how a cap points at its parent. It packs
-`(generation << 16) | (proc_id << 8) | slot` into a `u32`
-(`types.rs:132`–`141`), with `CapId::ROOT = u32::MAX`
+`(epoch << 32) | (generation << 16) | (proc_id << 8) | slot` into a
+`u64` — the epoch counts the processes that have owned that CSpace —
+with `CapId::ROOT = u64::MAX`
 (`types.rs:123`) marking an original kernel-issued cap that has no
 parent. That 16-bit generation field is the anti-ABA mechanism, and we
 will come back to it.

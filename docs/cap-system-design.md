@@ -284,14 +284,14 @@ pub struct Cap {
     pub badge: u32,                 // 4 bytes
 
     /// Parent cap reference. `CapId::ROOT` for original kernel mints.
-    pub parent: CapId,              // 4 bytes (proc_id:8 | slot:8 | gen:16)
-
-    /// Generation counter for THIS slot. Incremented every time the
-    /// slot is re-occupied. Protects against ABA when a child still
-    /// references a parent slot that has been freed and reused.
-    pub generation: u32,            // 4 bytes
+    pub parent: CapId,              // 8 bytes (epoch:32 | gen:16 | proc_id:8 | slot:8)
 }
 ```
+
+The listing shows the fields, not their order: `parent` comes first in
+the source so the struct has no padding. A slot's generation lives in
+`CSpace::generations` only; the copy a `Cap` used to carry was never
+read and made room for the CSpace epoch in `CapId` (INV-17).
 
 Total: 16 bytes. `#[repr(C)]` ensures the layout is stable for
 formal-verification tooling and for serialization in Phase 4 audit.

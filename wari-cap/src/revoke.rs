@@ -47,7 +47,7 @@
 
 use wari_error::KernelError;
 
-use crate::cspace::{CSpace, CSPACE_SLOTS, MAX_PROCS};
+use crate::cspace::{CSpace, CSPACE_SLOTS, EPOCH_RETIRED, MAX_PROCS};
 use crate::objects::ObjectPools;
 use crate::tree::{self, SlotRef};
 use crate::types::{Cap, ObjectKind};
@@ -88,13 +88,13 @@ use crate::types::{Cap, ObjectKind};
 /// use wari_cap::revoke::insert;
 /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
 /// let mut cs = [const { CSpace::new() }; MAX_PROCS];
-/// let root = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+/// let root = Cap { badge: 0, parent: CapId::ROOT,
 ///                  pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
 /// insert(&mut cs, 0, 1, root).unwrap();
-/// let child = Cap::derive(&root, CapId::new(0, 1, cs[0].generation(1)), CAP_RIGHT_READ, 0).unwrap();
+/// let child = Cap::derive(&root, cs[0].cap_id(0, 1), CAP_RIGHT_READ, 0).unwrap();
 /// insert(&mut cs, 0, 2, child).unwrap();
 /// // A parent reference to an empty slot is refused.
-/// let orphan = Cap::derive(&root, CapId::new(0, 9, 0), CAP_RIGHT_READ, 0).unwrap();
+/// let orphan = Cap::derive(&root, CapId::new(0, 9, 0, 0), CAP_RIGHT_READ, 0).unwrap();
 /// assert!(insert(&mut cs, 0, 3, orphan).is_err());
 /// ```
 pub fn insert(
@@ -112,7 +112,7 @@ pub fn insert(
     let (pp, ps) = (parent.proc_id() as usize, parent.slot() as usize);
     if pp >= MAX_PROCS
         || cs[pp].slots[ps].is_empty()
-        || cs[pp].generations[ps] != cap.parent.generation()
+        || cs[pp].cap_id(pp as u8, ps as u8) != cap.parent
     {
         return Err(KernelError::InvalidArgument);
     }
@@ -120,8 +120,6 @@ pub fn insert(
     if cap.is_empty() || !space.accepts_a_cap(slot) {
         return Err(KernelError::InvalidArgument);
     }
-    let mut cap = cap;
-    cap.generation = space.generations[slot as usize] as u32;
     space.slots[slot as usize] = cap;
     tree::attach_first(cs, parent, SlotRef::new(proc_id, slot));
     Ok(())
@@ -241,7 +239,7 @@ const MAX_WALK_STEPS: usize = 2 * MAX_PROCS * CSPACE_SLOTS;
 /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
 /// let mut cs = [const { CSpace::new() }; MAX_PROCS];
 /// let mut pools = ObjectPools::new();
-/// let root = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+/// let root = Cap { badge: 0, parent: CapId::ROOT,
 ///                  pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
 /// insert(&mut cs, 3, 7, root).unwrap();
 /// assert!(teardown(&mut cs, &mut pools, 3).is_ok());
@@ -282,13 +280,18 @@ pub fn teardown(
 ///
 /// # Contract
 ///
-/// - **Postcondition on success**: the CSpace equals `CSpace::new()`
-///   (every slot empty, every generation 0, no links). Object refcounts
-///   are not touched — the same as the plain reset this replaces;
-///   tenant teardown is separate work.
+/// - **Postcondition on success**: every slot is empty, every
+///   generation is 0, there are no links, and the CSpace's epoch is one
+///   higher. So no [`crate::types::CapId`] taken under the previous owner matches a
+///   cap of the next one, even at the same slot and generation, and a
+///   slot the previous owner retired
+///   ([`crate::cspace::GENERATION_RETIRED`]) is usable again (INV-17).
+///   Object refcounts are not touched: run [`teardown`] first.
 /// - **Errors**: `InvalidArgument`, changing nothing, if `proc_id` is
-///   out of range or any of its caps has a parent or a child in another
-///   CSpace.
+///   out of range, any of its caps has a parent or a child in another
+///   CSpace, or the epoch has reached
+///   [`crate::cspace::EPOCH_RETIRED`] — that proc id can never be
+///   given to another process.
 /// - **Panics**: never.
 ///
 /// Cost: O(256 + children of its caps).
@@ -298,6 +301,7 @@ pub fn teardown(
 /// use wari_cap::revoke::reset_isolated;
 /// let mut cs = [const { CSpace::new() }; MAX_PROCS];
 /// assert!(reset_isolated(&mut cs, 3).is_ok());
+/// assert_eq!(cs[3].epoch(), 1);
 /// assert!(reset_isolated(&mut cs, MAX_PROCS as u8).is_err());
 /// ```
 pub fn reset_isolated(cs: &mut [CSpace; MAX_PROCS], proc_id: u8) -> Result<(), KernelError> {
@@ -317,7 +321,12 @@ pub fn reset_isolated(cs: &mut [CSpace; MAX_PROCS], proc_id: u8) -> Result<(), K
             c = tree::link(cs, c).next;
         }
     }
+    let epoch = cs[proc_id as usize].epoch;
+    if epoch >= EPOCH_RETIRED {
+        return Err(KernelError::InvalidArgument);
+    }
     cs[proc_id as usize] = CSpace::new();
+    cs[proc_id as usize].epoch = epoch + 1;
     Ok(())
 }
 
@@ -562,7 +571,6 @@ mod tests {
         let root = Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 0,
             pool_index: ep_idx,
             kind: ObjectKind::Endpoint,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_GRANT,
@@ -581,9 +589,8 @@ mod tests {
         child: (u8, u8),
     ) {
         let (pp, ps) = parent;
-        let p_gen = cs[pp as usize].generations[ps as usize];
         let parent_cap = cs[pp as usize].slots[ps as usize];
-        let parent_id = CapId::new(pp, ps, p_gen);
+        let parent_id = cs[pp as usize].cap_id(pp, ps);
         let child_cap = Cap::derive(&parent_cap, parent_id, CAP_RIGHT_READ, 0).unwrap();
         inc_refcount(pools, child_cap.kind, child_cap.pool_index);
         insert(cs, child.0, child.1, child_cap).unwrap();
@@ -656,7 +663,6 @@ mod tests {
         let second = Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 0,
             pool_index: ep_idx,
             kind: ObjectKind::Endpoint,
             rights: CAP_RIGHT_READ,
@@ -681,7 +687,7 @@ mod tests {
         let (mut cs, mut pools) = fresh();
         install_root_ep(&mut cs, &mut pools, 0, 1);
         let parent = cs[0].get(1);
-        let stale = CapId::new(0, 1, cs[0].generation(1));
+        let stale = cs[0].cap_id(0, 1);
         revoke(&mut cs, &mut pools, 0, 1).unwrap();
         install_root_ep(&mut cs, &mut pools, 0, 1); // same slot, new occupant
         let child = Cap::derive(&parent, stale, CAP_RIGHT_READ, 0).unwrap();
@@ -690,14 +696,14 @@ mod tests {
             Err(KernelError::InvalidArgument)
         );
         // A reference to an empty slot or an impossible proc fares no better.
-        let dangling = Cap::derive(&parent, CapId::new(0, 9, 0), CAP_RIGHT_READ, 0).unwrap();
+        let dangling = Cap::derive(&parent, CapId::new(0, 9, 0, 0), CAP_RIGHT_READ, 0).unwrap();
         assert_eq!(
             insert(&mut cs, 1, 3, dangling),
             Err(KernelError::InvalidArgument)
         );
         let far = Cap::derive(
             &parent,
-            CapId::new(MAX_PROCS as u8, 0, 0),
+            CapId::new(MAX_PROCS as u8, 0, 0, 0),
             CAP_RIGHT_READ,
             0,
         )
@@ -715,7 +721,7 @@ mod tests {
         let (mut cs, mut pools) = fresh();
         install_root_ep(&mut cs, &mut pools, 0, 1);
         let root = cs[0].get(1);
-        let id = CapId::new(0, 1, cs[0].generation(1));
+        let id = cs[0].cap_id(0, 1);
         let child = Cap::derive(&root, id, CAP_RIGHT_READ, 0).unwrap();
         assert_eq!(
             insert(&mut cs, 0, 1, child),
@@ -767,7 +773,7 @@ mod tests {
         install_child(&mut cs, &mut pools, (0, 3), (2, 6));
         delete(&mut cs, &mut pools, 0, 3).unwrap();
         well_formed(&cs);
-        let root_id = CapId::new(0, 1, cs[0].generation(1));
+        let root_id = cs[0].cap_id(0, 1);
         assert_eq!(cs[0].get(5).parent, root_id);
         assert_eq!(cs[2].get(6).parent, root_id);
         revoke(&mut cs, &mut pools, 0, 1).unwrap();
@@ -828,7 +834,7 @@ mod tests {
         install_child(&mut cs, &mut pools, (0, 1), (0, 2));
         install_child(&mut cs, &mut pools, (0, 2), (0, 3));
         install_child(&mut cs, &mut pools, (0, 2), (2, 7)); // in another CSpace
-        let root_id = CapId::new(0, 1, cs[0].generations[1]);
+        let root_id = cs[0].cap_id(0, 1);
 
         delete(&mut cs, &mut pools, 0, 2).unwrap();
 
@@ -941,7 +947,74 @@ mod tests {
         delete(&mut cs, &mut pools, 2, 5).unwrap(); // generation 1 at (2,5)
         assert_eq!(reset_isolated(&mut cs, 2), Ok(()));
         assert!((0..=255u8).all(|s| cs[2].get(s).is_empty() && cs[2].generation(s) == 0));
+        assert_eq!(cs[2].epoch(), 1);
         well_formed(&cs);
+    }
+
+    /// The attack the epoch closes: the generations start again at 0
+    /// for the next owner, so a reference from the previous owner names
+    /// the same slot **and the same generation** as the new cap. Only
+    /// the epoch tells them apart.
+    #[test]
+    fn a_reference_from_the_previous_owner_never_matches_the_next() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 2, 1);
+        let stale = cs[2].cap_id(2, 1);
+        teardown(&mut cs, &mut pools, 2).unwrap();
+        reset_isolated(&mut cs, 2).unwrap();
+
+        install_root_ep(&mut cs, &mut pools, 2, 1);
+        let new_cap = cs[2].get(1);
+        let current = cs[2].cap_id(2, 1);
+        assert_eq!(
+            (stale.slot(), stale.generation()),
+            (current.slot(), current.generation()),
+            "same slot, same generation"
+        );
+        assert_ne!(stale, current);
+        let forged = Cap::derive(&new_cap, stale, CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(
+            insert(&mut cs, 4, 4, forged),
+            Err(KernelError::InvalidArgument)
+        );
+        // The current reference works.
+        let child = Cap::derive(&new_cap, current, CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(insert(&mut cs, 4, 4, child), Ok(()));
+        well_formed(&cs);
+    }
+
+    /// A tenant that saturates one of its slots retires it for itself
+    /// only: the next owner of the proc id gets every slot back.
+    #[test]
+    fn a_slot_retired_by_one_owner_is_usable_by_the_next() {
+        let (mut cs, mut pools) = fresh();
+        cs[3].generations[2] = crate::cspace::GENERATION_RETIRED;
+        assert!(!cs[3].accepts_a_cap(2));
+        teardown(&mut cs, &mut pools, 3).unwrap();
+        reset_isolated(&mut cs, 3).unwrap();
+        assert!(cs[3].accepts_a_cap(2));
+        install_root_ep(&mut cs, &mut pools, 3, 2);
+        well_formed(&cs);
+    }
+
+    /// A CSpace whose epoch saturated is retired: it is refused rather
+    /// than wrapped to an epoch an old reference could name.
+    #[test]
+    fn reset_isolated_refuses_a_retired_epoch() {
+        let (mut cs, _pools) = fresh();
+        cs[5].epoch = EPOCH_RETIRED - 1;
+        assert_eq!(reset_isolated(&mut cs, 5), Ok(()));
+        assert_eq!(cs[5].epoch(), EPOCH_RETIRED);
+        cs[5].generations[9] = 4;
+        assert_eq!(
+            reset_isolated(&mut cs, 5),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            (cs[5].epoch(), cs[5].generation(9)),
+            (EPOCH_RETIRED, 4),
+            "nothing changed"
+        );
     }
 
     /// A CSpace linked to another one is refused, either way round:
@@ -1012,7 +1085,7 @@ mod tests {
         install_child(&mut cs, &mut pools, (2, 1), (2, 5));
         delete(&mut cs, &mut pools, 2, 5).unwrap();
         install_child(&mut cs, &mut pools, (2, 1), (2, 5)); // generation 1
-        let stale = CapId::new(2, 1, cs[2].generation(1));
+        let stale = cs[2].cap_id(2, 1);
         let before = cs[2].generations;
 
         teardown(&mut cs, &mut pools, 2).unwrap();
@@ -1075,7 +1148,6 @@ mod tests {
         let cap = Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 0,
             pool_index: sock,
             kind: ObjectKind::Socket,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
@@ -1097,7 +1169,7 @@ mod tests {
         revoke(&mut cs, &mut pools, 3, 4).unwrap();
         assert_eq!(cs[3].generation(4), crate::cspace::GENERATION_RETIRED);
         let p = cs[0].get(1);
-        let child = Cap::derive(&p, CapId::new(0, 1, 0), CAP_RIGHT_READ, 0).unwrap();
+        let child = Cap::derive(&p, CapId::new(0, 1, 0, 0), CAP_RIGHT_READ, 0).unwrap();
         assert_eq!(
             insert(&mut cs, 3, 4, child),
             Err(KernelError::InvalidArgument)
@@ -1180,7 +1252,6 @@ mod tests {
         let net_cap = Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 0,
             pool_index: net_idx,
             kind: ObjectKind::Net,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
@@ -1189,8 +1260,7 @@ mod tests {
         let sock_idx = socket_with_one_cap(&mut pools, 3);
         let socket_cap = Cap {
             badge: 0,
-            parent: CapId::new(2, 2, 0),
-            generation: 0,
+            parent: CapId::new(2, 2, 0, 0),
             pool_index: sock_idx,
             kind: ObjectKind::Socket,
             rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
