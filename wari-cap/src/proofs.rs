@@ -469,3 +469,12 @@ fn delete_hands_the_children_to_the_grandparent() {
         }
     }
 }
+
+// Teardown (`crate::revoke::teardown`, PM-111) has no harness here. One
+// was written — the same 6 shapes, three dying procs — and CBMC was
+// still unwinding after 25 minutes: teardown scans all 256 slots of a
+// CSpace and `is_vacant` scans them again, and Kani's single unwind
+// bound then applies 257 to revoke's walk as well. Its postcondition is
+// held instead by the property test against the scan oracle
+// (`crate::oracle`, a teardown step in 10 000 random sequences) and by
+// the `teardown_*` host tests in `crate::revoke`.

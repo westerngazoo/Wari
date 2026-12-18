@@ -394,19 +394,29 @@ revoke takes its own child and nothing else), and
 `delete_hands_the_children_to_the_grandparent`.
 
 **When this breaks**: a single slot is re-occupied 65,535 times in
-one boot. The counter then saturates and **nothing refuses** the next
-mint — there is no `OutOfHandles` check on saturation (an earlier
-version of this entry said there was). With PM-88's re-parenting the
-derivation tree no longer depends on generations, so a saturated
-counter cannot attach a stale child to a new occupant. What can alias
-is a cached handle that records a generation, such as the registered
-ring handles (`kernel/src/cap/ring_drain.rs`): after saturation an
-old handle matches the new cap in the same slot. That is not an
-escalation — the operation re-checks the cap in the slot — but it is
-a weaker guarantee than this invariant states, and a refusal on
-saturation is open work. Also open: re-using a proc id rebuilds its
-CSpace with `CSpace::new()`, which resets every generation to 0
-(`kernel/src/cap/boot.rs`; tracked with the process-exit teardown).
+one boot. The counter then saturates at `GENERATION_RETIRED`
+(`u16::MAX`) and the slot is **retired**: `insert` and
+`CSpace::insert_root` refuse it and `find_empty` skips it, so no two
+occupants of a slot ever carry the same generation and a cached handle
+that records one (the registered ring handles,
+`kernel/src/cap/ring_drain.rs`) cannot match a later cap. The cost is
+one slot of one CSpace, lost until that CSpace is rebuilt — today when
+its proc id is reused (see below); for the rest of the boot once
+teardown keeps the generations. That second case needs a decision
+before the kernel adopts teardown: a tenant can retire one of its own
+*boot-granted* slots (65 535 mint/delete cycles on it), and the next
+tenant given that proc id could then not be granted its caps. Host tests:
+`a_retired_slot_takes_no_cap_and_is_skipped` (`wari_cap::cspace`) and
+`insert_refuses_a_retired_slot` (`wari_cap::revoke`).
+
+Still open: re-using a proc id rebuilds its CSpace with
+`CSpace::new()`, which resets every generation to 0
+(`kernel/src/cap/boot.rs`). `wari_cap::revoke::teardown` is the
+replacement — it empties a dead process's CSpace and keeps the
+generations (host tests `teardown_*` and the teardown step of the
+property test against the scan oracle; no Kani harness, see
+`wari-cap/src/proofs.rs`) — and the kernel adopts it with the
+process-exit teardown.
 
 ### INV-18 · CSpace Slot Index Bounds *(Phase 1b)*
 
@@ -1093,7 +1103,7 @@ is INV-32.
 | `kernel/src/cap/static_caps.rs`         | `Caps` construction + `caps_for` lookup                            | INV-1        | Plain-value caps; immutable post-load on a single-hart kernel |
 | `kernel/src/cap/types.rs` (`Cap::derive`) | Pure-function rights check + kind/pool preservation                | INV-10, INV-15, INV-16 | Mint primitive; no `unsafe`; Kani-proven in `cap::proofs` |
 | `wari-cap/src/cspace.rs` (`lookup`, `get`)  | Bounds-checked slot access                              | INV-18, INV-33 | Slot array private to `wari-cap` |
-| `wari-cap/src/revoke.rs` (`remove`) | `saturating_add` on per-slot generation counter             | INV-17       | Anti-ABA; saturates at `u16::MAX` (no refusal yet, see INV-17) |
+| `wari-cap/src/revoke.rs` (`remove`) | `saturating_add` on per-slot generation counter             | INV-17       | Anti-ABA; saturates at `u16::MAX`, where `insert` retires the slot (INV-17) |
 | `kernel/src/mmio/plic.rs` (`init`)             | `csrs sie` to enable S-mode external interrupts             | INV-7        | Privileged S-mode CSR write; matches `trap::install` pattern |
 | `kernel/src/mmio/plic.rs` (priority/enable/threshold/claim/complete) | `VolatilePtr<u32>::new` over PLIC_BASE-derived addresses | INV-3 | PLIC at fixed RV64 base 0x0c000000 |
 | `kernel/src/mmio/plic.rs` (`bind_irq_to_notification`, `notification_for_irq`, `dispatch`) | `addr_of[_mut]!(IRQ_NOTIFICATION_BINDINGS)` static-mut access | INV-1, INV-8, INV-23 | Single-hart, post-init, read-only-after-bind boot table |

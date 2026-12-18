@@ -12,7 +12,7 @@
 //! it was replaced.
 //!
 //! The property test applies the same random sequence of
-//! insert / mint / copy / delete / revoke to two CSpace arrays, one
+//! insert / mint / copy / delete / revoke / teardown to two CSpace arrays, one
 //! through `crate::revoke` and one through this oracle, and requires
 //! identical slots, generations and object refcounts after every step,
 //! plus a well-formed tree (`crate::tree::check`).
@@ -59,7 +59,9 @@ impl RevokeSet {
 // ─────────────────────────────────────────────────────────────────
 
 /// Place `cap` (slot already checked empty, parent already checked
-/// live) with the slot's generation. No links.
+/// live) with the slot's generation. No links. It does not know about
+/// retired slots (`GENERATION_RETIRED`): the sequences are far too
+/// short to saturate a counter, and the unit tests cover the refusal.
 pub(crate) fn insert(cs: &mut [CSpace; MAX_PROCS], proc_id: u8, slot: u8, mut cap: Cap) {
     let space = &mut cs[proc_id as usize];
     cap.generation = space.generations[slot as usize] as u32;
@@ -91,6 +93,22 @@ pub(crate) fn delete(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, proc
 pub(crate) fn revoke(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, proc_id: u8, slot: u8) {
     let mut set = RevokeSet::new();
     set.add(proc_id, slot);
+    discover(cs, &mut set);
+    clear(cs, pools, &set);
+}
+
+/// Tenant teardown as one set: every cap the process holds is a
+/// revoke target at once, then a single discovery and a single clear.
+/// Deliberately not the slot-by-slot loop `crate::revoke::teardown`
+/// uses, so the two agree only if that loop is right.
+#[cfg(test)]
+pub(crate) fn teardown(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, proc_id: u8) {
+    let mut set = RevokeSet::new();
+    for slot in 0..CSPACE_SLOTS {
+        if !cs[proc_id as usize].slots[slot].is_empty() {
+            set.add(proc_id, slot as u8);
+        }
+    }
     discover(cs, &mut set);
     clear(cs, pools, &set);
 }
@@ -278,6 +296,7 @@ mod tests {
         cross_cspace_deletes: u32,
         root_deletes_with_children: u32,
         refused_inserts: u32,
+        teardowns_reaching_other_cspaces: u32,
     }
 
     fn occupied_count(w: &World) -> usize {
@@ -370,11 +389,27 @@ mod tests {
                 revoke::delete(&mut linked.cs, &mut linked.pools, p, s).unwrap();
                 delete(&mut oracle.cs, &mut oracle.pools, p, s);
             }
-            _ => {
+            80..=94 => {
                 let before = occupied_count(linked);
                 revoke::revoke(&mut linked.cs, &mut linked.pools, p, s).unwrap();
                 revoke(&mut oracle.cs, &mut oracle.pools, p, s);
                 seen.deep_revokes += u32::from(before - occupied_count(linked) >= 3);
+            }
+            // The process holding (p, s) dies.
+            _ => {
+                let own = SLOTS
+                    .iter()
+                    .filter(|&&s| !linked.cs[p as usize].get(s).is_empty())
+                    .count();
+                let before = occupied_count(linked);
+                let generations = linked.cs[p as usize].generations;
+                revoke::teardown(&mut linked.cs, &mut linked.pools, p).unwrap();
+                teardown(&mut oracle.cs, &mut oracle.pools, p);
+                assert!(linked.cs[p as usize].is_vacant());
+                assert!((0..CSPACE_SLOTS)
+                    .all(|i| linked.cs[p as usize].generations[i] >= generations[i]));
+                seen.teardowns_reaching_other_cspaces +=
+                    u32::from(before - occupied_count(linked) > own);
             }
         }
     }
@@ -407,11 +442,12 @@ mod tests {
         }
         // Each interesting shape must occur often, not just once.
         eprintln!(
-            "deep revokes {}, cross-CSpace deletes {}, root deletes with children {}, refused inserts {}",
+            "deep revokes {}, cross-CSpace deletes {}, root deletes with children {}, refused inserts {}, teardowns reaching other CSpaces {}",
             seen.deep_revokes,
             seen.cross_cspace_deletes,
             seen.root_deletes_with_children,
-            seen.refused_inserts
+            seen.refused_inserts,
+            seen.teardowns_reaching_other_cspaces
         );
         assert!(
             seen.deep_revokes > 1_000,
@@ -432,6 +468,11 @@ mod tests {
             seen.refused_inserts > 1_000,
             "refused: {}",
             seen.refused_inserts
+        );
+        assert!(
+            seen.teardowns_reaching_other_cspaces > 1_000,
+            "teardowns: {}",
+            seen.teardowns_reaching_other_cspaces
         );
     }
 }

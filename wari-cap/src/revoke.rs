@@ -72,10 +72,11 @@ use crate::types::{Cap, ObjectKind};
 ///   The object's refcount is unchanged: callers bump it with
 ///   [`inc_refcount`], as before.
 /// - **Errors**: `InvalidArgument`, changing nothing, if `proc_id` is
-///   out of range, the slot is occupied, `cap` is empty, or `cap.parent`
-///   names no live cap — out of range, empty, or a slot re-occupied
-///   since the reference was taken (INV-17). A cap is never installed
-///   as an orphan.
+///   out of range, the slot is occupied or retired
+///   ([`crate::cspace::GENERATION_RETIRED`]), `cap` is empty, or
+///   `cap.parent` names no live cap — out of range, empty, or a slot
+///   re-occupied since the reference was taken (INV-17). A cap is never
+///   installed as an orphan.
 /// - **Panics**: never.
 ///
 /// Cost: O(1).
@@ -116,7 +117,7 @@ pub fn insert(
         return Err(KernelError::InvalidArgument);
     }
     let space = &mut cs[proc_id as usize];
-    if cap.is_empty() || !space.slots[slot as usize].is_empty() {
+    if cap.is_empty() || !space.accepts_a_cap(slot) {
         return Err(KernelError::InvalidArgument);
     }
     let mut cap = cap;
@@ -193,6 +194,85 @@ pub fn revoke(
 
 /// Upper bound on `revoke`'s walk: two steps per cap that can exist.
 const MAX_WALK_STEPS: usize = 2 * MAX_PROCS * CSPACE_SLOTS;
+
+/// Revoke every cap `proc_id` holds — each with its whole subtree, in
+/// whatever CSpace the descendants sit — leaving its CSpace vacant for
+/// the next process given that proc id.
+///
+/// This is what a process's death does to its authority: nothing it
+/// held, and nothing anyone derived from what it held, survives it
+/// (seL4 deletes a dying thread's CSpace the same way, cap by cap —
+/// `finaliseCap` on the CNode). Caps the process *received* are leaves
+/// or subtrees under someone else's cap: revoking them here takes only
+/// the process's own branch and leaves the giver's cap in place.
+///
+/// **Not for the kernel's own proc id.** Every cap in the system
+/// derives from an authority the kernel holds in proc 0, so tearing
+/// that CSpace down revokes all of them. This function does not refuse
+/// it — which proc ids may die is the caller's policy.
+///
+/// # Contract
+///
+/// - **Precondition**: none; bounds are checked here.
+/// - **Postcondition on success**:
+///   - `cs[proc_id]` is vacant ([`CSpace::is_vacant`]): no slot holds a
+///     cap, so no link in any CSpace names one of its slots.
+///   - **No generation counter anywhere was lowered**; every slot that
+///     was emptied had its counter bumped (INV-17). The CSpace is *not*
+///     reset to `CSpace::new()`: a stale `CapId` from the old occupant
+///     can never match a cap of the new one.
+///   - Every object whose refcount reached zero is back in its pool —
+///     Sockets excepted, which stay capless for
+///     [`take_capless_socket`] (INV-26); the caller runs that drain
+///     next.
+/// - **Errors**: `InvalidArgument` if `proc_id` is out of range
+///   (nothing changed), or if a cap could not be revoked because the
+///   links are corrupted (INV-33 rules that out). In the second case
+///   every other cap was still revoked, and the CSpace is **not**
+///   vacant: the caller must not hand the proc id to anyone.
+/// - **Panics**: never.
+///
+/// Cost: O(256 + caps revoked).
+///
+/// ```
+/// use wari_cap::cspace::{CSpace, MAX_PROCS};
+/// use wari_cap::objects::ObjectPools;
+/// use wari_cap::revoke::{insert, teardown};
+/// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+/// let mut cs = [const { CSpace::new() }; MAX_PROCS];
+/// let mut pools = ObjectPools::new();
+/// let root = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+///                  pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+/// insert(&mut cs, 3, 7, root).unwrap();
+/// assert!(teardown(&mut cs, &mut pools, 3).is_ok());
+/// assert!(cs[3].is_vacant());
+/// assert_eq!(cs[3].generation(7), 1); // bumped, not reset
+/// assert!(teardown(&mut cs, &mut pools, MAX_PROCS as u8).is_err());
+/// ```
+pub fn teardown(
+    cs: &mut [CSpace; MAX_PROCS],
+    pools: &mut ObjectPools,
+    proc_id: u8,
+) -> Result<(), KernelError> {
+    if (proc_id as usize) >= MAX_PROCS {
+        return Err(KernelError::InvalidArgument);
+    }
+    // `usize` loop: `0..CSPACE_SLOTS as u8` would be an empty range.
+    for slot in 0..CSPACE_SLOTS {
+        // An earlier revoke may already have emptied this slot (a cap
+        // derived from another cap of the same process).
+        if !cs[proc_id as usize].slots[slot].is_empty() {
+            // A failure leaves the slot occupied; the check below
+            // reports it once every other cap has been revoked.
+            let _ = revoke(cs, pools, proc_id, slot as u8);
+        }
+    }
+    if cs[proc_id as usize].is_vacant() {
+        Ok(())
+    } else {
+        Err(KernelError::InvalidArgument)
+    }
+}
 
 /// Clear the whole CSpace of `proc_id` for a new occupant of that proc
 /// id, **only if** none of its caps is linked to another CSpace — no
@@ -886,6 +966,143 @@ mod tests {
             !cs[2].get(5).is_empty() && !cs[3].get(1).is_empty(),
             "nothing changed"
         );
+        well_formed(&cs);
+    }
+
+    // ---- teardown (PM-111) ----
+
+    /// Everything the dying process holds goes — roots, caps it was
+    /// given, caps it derived for itself and for others — and nothing
+    /// else does.
+    #[test]
+    fn teardown_revokes_all_the_process_held_and_all_derived_from_it() {
+        let (mut cs, mut pools) = fresh();
+        // The dying process (2) owns an endpoint and handed caps on it
+        // to 3, which handed one on to 4.
+        let own = install_root_ep(&mut cs, &mut pools, 2, 1);
+        install_child(&mut cs, &mut pools, (2, 1), (2, 9));
+        install_child(&mut cs, &mut pools, (2, 1), (3, 5));
+        install_child(&mut cs, &mut pools, (3, 5), (4, 5));
+        // It also holds a cap the kernel (0) gave it, with a sibling
+        // given to 3 and a child it derived for 4.
+        let given = install_root_ep(&mut cs, &mut pools, 0, 1);
+        install_child(&mut cs, &mut pools, (0, 1), (2, 255));
+        install_child(&mut cs, &mut pools, (0, 1), (3, 6));
+        install_child(&mut cs, &mut pools, (2, 255), (4, 6));
+
+        assert_eq!(teardown(&mut cs, &mut pools, 2), Ok(()));
+
+        assert!(cs[2].is_vacant());
+        for gone in [(3, 5), (4, 5), (4, 6)] {
+            assert!(cs[gone.0].get(gone.1).is_empty(), "{gone:?} outlived 2");
+        }
+        assert!(!cs[0].get(1).is_empty(), "the giver keeps its cap");
+        assert!(!cs[3].get(6).is_empty(), "a sibling grant is untouched");
+        assert!(pools.endpoints.get(own).is_none(), "its endpoint is freed");
+        assert_eq!(pools.endpoints.get(given).unwrap().refcount, 2);
+        well_formed(&cs);
+    }
+
+    /// C3: the CSpace is handed on with its generations, so a reference
+    /// to a cap of the dead process never matches one of the next.
+    #[test]
+    fn teardown_never_lowers_a_generation_so_a_stale_reference_stays_dead() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 2, 1);
+        install_child(&mut cs, &mut pools, (2, 1), (2, 5));
+        delete(&mut cs, &mut pools, 2, 5).unwrap();
+        install_child(&mut cs, &mut pools, (2, 1), (2, 5)); // generation 1
+        let stale = CapId::new(2, 1, cs[2].generation(1));
+        let before = cs[2].generations;
+
+        teardown(&mut cs, &mut pools, 2).unwrap();
+
+        for (s, was) in before.iter().enumerate() {
+            assert!(cs[2].generations[s] >= *was, "slot {s} went back");
+        }
+        assert_eq!((cs[2].generation(1), cs[2].generation(5)), (1, 2));
+        // The next occupant of proc 2 installs a cap in the same slot;
+        // a child naming the old one is refused.
+        let ep = install_root_ep(&mut cs, &mut pools, 2, 1);
+        let new_cap = cs[2].get(1);
+        assert_eq!(new_cap.pool_index, ep);
+        let forged = Cap::derive(&new_cap, stale, CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(
+            insert(&mut cs, 4, 4, forged),
+            Err(KernelError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn teardown_of_a_vacant_cspace_or_a_bad_proc_changes_nothing() {
+        let (mut cs, mut pools) = fresh();
+        let ep = install_root_ep(&mut cs, &mut pools, 1, 1);
+        assert_eq!(teardown(&mut cs, &mut pools, 2), Ok(()));
+        assert_eq!(
+            teardown(&mut cs, &mut pools, MAX_PROCS as u8),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            teardown(&mut cs, &mut pools, u8::MAX),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(pools.endpoints.get(ep).unwrap().refcount, 1);
+        assert!((0..MAX_PROCS).all(|p| p == 1 || cs[p].is_vacant()));
+        assert_eq!(cs[2].generations, [0; CSPACE_SLOTS]);
+    }
+
+    /// A full CSpace — every slot, the last included — is emptied.
+    #[test]
+    fn teardown_empties_a_full_cspace() {
+        let (mut cs, mut pools) = fresh();
+        let ep = install_root_ep(&mut cs, &mut pools, 0, 1);
+        for s in 0..CSPACE_SLOTS {
+            install_child(&mut cs, &mut pools, (0, 1), (5, s as u8));
+        }
+        assert_eq!(teardown(&mut cs, &mut pools, 5), Ok(()));
+        assert!(cs[5].is_vacant());
+        assert_eq!(cs[5].generations, [1; CSPACE_SLOTS]);
+        assert_eq!(pools.endpoints.get(ep).unwrap().refcount, 1);
+        well_formed(&cs);
+    }
+
+    /// Sockets a dead process held are left capless for the INV-26
+    /// drain, not freed with the handle lost.
+    #[test]
+    fn teardown_leaves_the_sockets_capless_for_the_drain() {
+        let (mut cs, mut pools) = fresh();
+        let sock = socket_with_one_cap(&mut pools, 77);
+        let cap = Cap {
+            badge: 0,
+            parent: CapId::ROOT,
+            generation: 0,
+            pool_index: sock,
+            kind: ObjectKind::Socket,
+            rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,
+        };
+        insert(&mut cs, 6, 8, cap).unwrap();
+        teardown(&mut cs, &mut pools, 6).unwrap();
+        assert_eq!(take_capless_socket(&mut pools), Some(77));
+        assert_eq!(take_capless_socket(&mut pools), None);
+    }
+
+    /// A slot whose generation saturated is retired: `insert` refuses
+    /// it rather than give two occupants the same generation.
+    #[test]
+    fn insert_refuses_a_retired_slot() {
+        let (mut cs, mut pools) = fresh();
+        install_root_ep(&mut cs, &mut pools, 0, 1);
+        cs[3].generations[4] = crate::cspace::GENERATION_RETIRED - 1;
+        install_child(&mut cs, &mut pools, (0, 1), (3, 4));
+        revoke(&mut cs, &mut pools, 3, 4).unwrap();
+        assert_eq!(cs[3].generation(4), crate::cspace::GENERATION_RETIRED);
+        let p = cs[0].get(1);
+        let child = Cap::derive(&p, CapId::new(0, 1, 0), CAP_RIGHT_READ, 0).unwrap();
+        assert_eq!(
+            insert(&mut cs, 3, 4, child),
+            Err(KernelError::InvalidArgument)
+        );
+        assert!(cs[3].get(4).is_empty());
         well_formed(&cs);
     }
 

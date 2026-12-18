@@ -63,10 +63,24 @@ pub const CSPACE_SLOTS: usize = 256;
 /// here, not an ABI change.
 pub const MAX_PROCS: usize = 16;
 
+/// The generation at which a slot is **retired**: it holds no cap and
+/// never will again.
+///
+/// A slot's counter goes up by one each time it empties and saturates
+/// here. One more occupant would carry the same generation as the next
+/// one after it, and a stale `CapId` naming the first would match the
+/// second — the ABA that INV-17 rules out. So a slot that reaches this
+/// value stops accepting caps instead of wrapping to 0 (the same choice
+/// as a saturating reference count: lose the resource, keep the
+/// guarantee).
+///
+/// 65 535 installs into one slot of one CSpace are needed to retire it.
+pub const GENERATION_RETIRED: u16 = u16::MAX;
+
 /// Per-process capability table.
 ///
-/// Constructed at process spawn (PR 2), torn down at process exit
-/// after revocation cascade (PR 3).
+/// Constructed at process spawn, emptied at process exit by
+/// `wari_cap::revoke::teardown`.
 #[repr(C)]
 pub struct CSpace {
     /// The capability slots. Index by `u8` (slot < CSPACE_SLOTS).
@@ -116,7 +130,8 @@ impl CSpace {
     /// - **Errors**: `InvalidArgument`, changing nothing, if the slot
     ///   is occupied, `cap` is empty, or `cap.parent` is not `ROOT`
     ///   (a derived cap goes through `wari_cap::revoke::insert`, which
-    ///   links it under its parent).
+    ///   links it under its parent), or the slot is retired
+    ///   ([`GENERATION_RETIRED`]).
     /// - **Panics**: never.
     ///
     /// ```
@@ -130,7 +145,7 @@ impl CSpace {
     /// ```
     pub fn insert_root(&mut self, slot: u8, mut cap: Cap) -> Result<(), KernelError> {
         let s = slot as usize;
-        if cap.is_empty() || !cap.parent.is_root() || !self.slots[s].is_empty() {
+        if cap.is_empty() || !cap.parent.is_root() || !self.accepts_a_cap(slot) {
             return Err(KernelError::InvalidArgument);
         }
         cap.generation = self.generations[s] as u32;
@@ -204,14 +219,52 @@ impl CSpace {
         }
     }
 
-    /// Find the first empty slot, returning its index.
+    /// `true` if a cap can be installed at `slot`: it is empty and not
+    /// retired ([`GENERATION_RETIRED`]).
+    ///
+    /// ```
+    /// use wari_cap::cspace::CSpace;
+    /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+    /// let mut cs = CSpace::new();
+    /// assert!(cs.accepts_a_cap(0));
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+    /// cs.insert_root(0, cap).unwrap();
+    /// assert!(!cs.accepts_a_cap(0)); // occupied
+    /// ```
+    pub fn accepts_a_cap(&self, slot: u8) -> bool {
+        let s = slot as usize;
+        self.slots[s].is_empty() && self.generations[s] != GENERATION_RETIRED
+    }
+
+    /// `true` if no slot holds a cap. Then no link anywhere names one
+    /// of this CSpace's slots (INV-33: an empty slot has no links and
+    /// is in no list), so a new process can be given it as it stands,
+    /// generations included.
+    ///
+    /// ```
+    /// use wari_cap::cspace::CSpace;
+    /// use wari_cap::types::{Cap, CapId, ObjectKind, CAP_RIGHT_READ};
+    /// let mut cs = CSpace::new();
+    /// assert!(cs.is_vacant());
+    /// let cap = Cap { badge: 0, parent: CapId::ROOT, generation: 0,
+    ///                 pool_index: 0, kind: ObjectKind::EventLog, rights: CAP_RIGHT_READ };
+    /// cs.insert_root(9, cap).unwrap();
+    /// assert!(!cs.is_vacant());
+    /// ```
+    pub fn is_vacant(&self) -> bool {
+        self.slots.iter().all(Cap::is_empty)
+    }
+
+    /// Find the first slot a cap can be installed in, returning its
+    /// index. Retired slots are skipped.
     ///
     /// Used by mint / copy operations that let the kernel choose the
     /// target slot (rather than userspace specifying one). Linear
     /// scan; fine for 256 slots.
     pub fn find_empty(&self) -> Result<u8, KernelError> {
-        for (i, slot) in self.slots.iter().enumerate() {
-            if slot.is_empty() {
+        for i in 0..CSPACE_SLOTS {
+            if self.accepts_a_cap(i as u8) {
                 return Ok(i as u8);
             }
         }
@@ -341,6 +394,36 @@ mod tests {
             cs.slots[i] = occupied_cap(ObjectKind::Endpoint);
         }
         assert_eq!(cs.find_empty(), Err(KernelError::OutOfHandles));
+    }
+
+    // ---- retired slots (INV-17) ----
+
+    #[test]
+    fn a_retired_slot_takes_no_cap_and_is_skipped() {
+        let mut cs = CSpace::new();
+        cs.generations[0] = GENERATION_RETIRED;
+        assert!(!cs.accepts_a_cap(0));
+        assert_eq!(
+            cs.insert_root(0, occupied_cap(ObjectKind::Endpoint)),
+            Err(KernelError::InvalidArgument)
+        );
+        assert!(cs.slots[0].is_empty(), "nothing was installed");
+        assert_eq!(cs.find_empty().unwrap(), 1);
+        // One below the limit is still usable: its occupant carries
+        // 65 534, and emptying the slot then retires it.
+        cs.generations[1] = GENERATION_RETIRED - 1;
+        assert!(cs
+            .insert_root(1, occupied_cap(ObjectKind::Endpoint))
+            .is_ok());
+    }
+
+    #[test]
+    fn a_retired_slot_does_not_keep_a_cspace_from_being_vacant() {
+        let mut cs = CSpace::new();
+        cs.generations[7] = GENERATION_RETIRED;
+        assert!(cs.is_vacant());
+        cs.slots[200] = occupied_cap(ObjectKind::Frame);
+        assert!(!cs.is_vacant());
     }
 
     #[test]
