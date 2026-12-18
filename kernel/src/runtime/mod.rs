@@ -35,6 +35,8 @@ pub mod manifest;
 pub mod net_blob;
 pub mod net_wait;
 pub mod noop_blob;
+#[cfg(feature = "sec-probes")]
+pub mod sec_probe_blob;
 pub mod sign;
 pub mod sockleak_blob;
 pub mod tier1_pool;
