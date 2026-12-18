@@ -77,6 +77,12 @@ umode = []
 # (ASIDLEN, ecall round trip, tenant switch, sbi_set_timer). Diagnostic
 # only — `scripts/build.sh bench` / `qemu-bench`, never production.
 umode-bench = ["umode"]
+# Security-probe kernel (QEMU only, never deployed). The two demo
+# tenant slots run the wasm named by the `WARI_SEC_PROBE_WASM` build
+# env var instead of the hello blob, and none of the other boot
+# tenants are registered, so an adversarial test owns the board:
+# `tests/security/src/lib.rs::boot_probe_kernel` builds and boots it.
+sec-probes = []
 
 [profile.release]
 panic = "abort"

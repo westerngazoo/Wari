@@ -363,7 +363,12 @@ fn pick_next_tenant() -> Option<u8> {
 /// module registry indexed by signed manifest hash.
 fn blob_for(module_id: ModuleId) -> &'static [u8] {
     match module_id {
+        #[cfg(not(feature = "sec-probes"))]
         ModuleId::Tier1Hello => runtime::hello_blob::HELLO_WASM,
+        // Security-probe kernel: the two demo tenant slots, with the
+        // demo tenants' caps, run the test's probe instead.
+        #[cfg(feature = "sec-probes")]
+        ModuleId::Tier1Hello => runtime::sec_probe_blob::PROBE_WASM,
         ModuleId::Tier1SockLeak => runtime::sockleak_blob::SOCKLEAK_WASM,
         ModuleId::Tier1IpcFlood => runtime::ipcflood_blob::IPCFLOOD_WASM,
         // Runtime-loaded module: verified payload held by the

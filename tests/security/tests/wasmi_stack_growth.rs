@@ -29,6 +29,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use wari_security_tests::recursion_bomb;
 use wasmi::core::TrapCode;
 use wasmi::{Config, Engine, Linker, Module, Store};
 
@@ -93,71 +94,6 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
-
-/// Unsigned LEB128.
-fn leb(mut v: u32, out: &mut Vec<u8>) {
-    loop {
-        let byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-/// Signed LEB128.
-fn sleb(mut v: i32, out: &mut Vec<u8>) {
-    loop {
-        let byte = (v & 0x7f) as u8;
-        v >>= 7;
-        let sign_clear = byte & 0x40 == 0;
-        if (v == 0 && sign_clear) || (v == -1 && !sign_clear) {
-            out.push(byte);
-            return;
-        }
-        out.push(byte | 0x80);
-    }
-}
-
-/// Hand-assembled, so the test needs no WAT parser:
-///
-/// ```wat
-/// (module
-///   (func $f (param i32) (local i64 × locals)
-///     (if (i32.eqz (local.get 0)) (then return))
-///     (call $f (i32.sub (local.get 0) (i32.const 1))))
-///   (func (export "_start") (call $f (i32.const depth))))
-/// ```
-fn recursion_bomb(locals: u32, depth: i32) -> Vec<u8> {
-    let mut f = vec![0x01]; // one group of locals
-    leb(locals, &mut f);
-    f.extend([
-        0x7e, // i64
-        0x20, 0x00, 0x45, 0x04, 0x40, 0x0f, 0x0b, // if (local 0 == 0) return
-        0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x00, 0x0b, // call f(local 0 - 1)
-    ]);
-    let mut start = vec![0x00, 0x41]; // no locals; i32.const
-    sleb(depth, &mut start);
-    start.extend([0x10, 0x00, 0x0b]); // call f
-
-    let mut code = vec![0x02];
-    for body in [&f, &start] {
-        leb(body.len() as u32, &mut code);
-        code.extend(body);
-    }
-    let mut module = vec![
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
-        0x01, 0x08, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, // types
-        0x03, 0x03, 0x02, 0x00, 0x01, // funcs
-        0x07, 0x0a, 0x01, 0x06, b'_', b's', b't', b'a', b'r', b't', 0x00, 0x01, // export
-        0x0a, // code section
-    ];
-    leb(code.len() as u32, &mut module);
-    module.extend(code);
-    module
-}
 
 #[test]
 fn a_recursion_bomb_is_trapped_but_first_takes_megabytes_for_little_fuel() {
