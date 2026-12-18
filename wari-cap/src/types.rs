@@ -124,14 +124,14 @@ pub enum ObjectKind {
 /// stale references.
 ///
 /// The epoch is the same protection one level up: it counts the
-/// processes that have owned `proc_id`'s CSpace
+/// times `proc_id`'s CSpace was reset for a new owner
 /// ([`crate::cspace::CSpace::epoch`]). A reference taken under one
 /// owner never matches a cap of the next, whatever the slot and its
 /// generation — which is what lets a recycled CSpace start its slot
-/// generations at 0 again. Prior art: the *allocation count* EROS
-/// keeps on every object and copies into the capabilities that name it
-/// (Shapiro, Smith and Farber, SOSP '99); here the object is the
-/// CSpace.
+/// generations at 0 again. Prior art: the per-object version number
+/// an EROS capability carries, which KeyKOS calls the allocation count
+/// (Shapiro, Smith and Farber, "EROS: a fast capability system",
+/// SOSP '99); here the object is the CSpace.
 ///
 /// `CapId::ROOT` (= `u64::MAX`) marks caps with no parent: the ones
 /// the kernel installs at boot or for a new process, and — since PM-88

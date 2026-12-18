@@ -66,9 +66,8 @@ use crate::types::{Cap, ObjectKind};
 /// # Contract
 ///
 /// - **Preconditions**: none beyond the types; everything is checked.
-/// - **Postcondition on success**: the slot holds `cap` with its
-///   `generation` field set to the slot's current generation, and the
-///   cap is the first child of its parent (a root sits in no list).
+/// - **Postcondition on success**: the slot holds `cap`, and the cap
+///   is the first child of its parent (a root sits in no list).
 ///   The object's refcount is unchanged: callers bump it with
 ///   [`inc_refcount`], as before.
 /// - **Errors**: `InvalidArgument`, changing nothing, if `proc_id` is

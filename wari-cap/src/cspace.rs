@@ -103,9 +103,9 @@ pub struct CSpace {
     /// Per-slot derivation links: first child and siblings
     /// (`crate::tree`, ADR-006). Written only by `crate::tree` (INV-33).
     pub(crate) links: [Link; CSPACE_SLOTS],
-    /// How many processes have owned this CSpace before the current
-    /// one. Part of every [`CapId`] that names one of its slots
-    /// (INV-17). Raised only by `wari_cap::revoke::reset_isolated`.
+    /// How many times this CSpace was reset for a new owner. Part of
+    /// every [`CapId`] that names one of its slots (INV-17). Raised
+    /// only by `wari_cap::revoke::reset_isolated`.
     pub(crate) epoch: u32,
 }
 
@@ -234,7 +234,8 @@ impl CSpace {
         }
     }
 
-    /// How many processes owned this CSpace before the current one.
+    /// How many times this CSpace was reset for a new owner
+    /// (`wari_cap::revoke::reset_isolated`).
     ///
     /// ```
     /// use wari_cap::cspace::CSpace;

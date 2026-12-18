@@ -59,7 +59,7 @@ impl RevokeSet {
 // ─────────────────────────────────────────────────────────────────
 
 /// Place `cap` (slot already checked empty, parent already checked
-/// live) with the slot's generation. No links. It does not know about
+/// live). No links. It does not know about
 /// retired slots (`GENERATION_RETIRED`): the sequences are far too
 /// short to saturate a counter, and the unit tests cover the refusal.
 pub(crate) fn insert(cs: &mut [CSpace; MAX_PROCS], proc_id: u8, slot: u8, cap: Cap) {

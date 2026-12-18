@@ -312,19 +312,21 @@ pub enum ObjectKind {
 ```rust
 /// Globally-unique reference to a cap slot.
 ///
-/// Encoding: bits 0..7 = slot, 8..15 = proc_id, 16..31 = generation.
-/// `CapId::ROOT` (= u32::MAX) marks original kernel-issued caps with
+/// Encoding: bits 0..7 = slot, 8..15 = proc_id, 16..31 = generation,
+/// 32..63 = epoch of the CSpace (INV-17).
+/// `CapId::ROOT` (= u64::MAX) marks original kernel-issued caps with
 /// no parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapId(pub u32);
+pub struct CapId(pub u64);
 
 impl CapId {
-    pub const ROOT: CapId = CapId(u32::MAX);
-    pub const fn new(proc_id: u8, slot: u8, generation: u16) -> Self { ... }
+    pub const ROOT: CapId = CapId(u64::MAX);
+    pub const fn new(proc_id: u8, slot: u8, generation: u16, epoch: u32) -> Self { ... }
     pub const fn proc_id(&self) -> u8 { ... }
     pub const fn slot(&self) -> u8 { ... }
     pub const fn generation(&self) -> u16 { ... }
-    pub const fn is_root(&self) -> bool { self.0 == u32::MAX }
+    pub const fn epoch(&self) -> u32 { ... }
+    pub const fn is_root(&self) -> bool { self.0 == u64::MAX }
 }
 ```
 
@@ -337,17 +339,19 @@ pub const CSPACE_SLOTS: usize = 256;
 pub struct CSpace {
     pub slots: [Cap; CSPACE_SLOTS],          // 4 KB
 
-    /// Per-slot generation counters, separate from the `Cap` field
-    /// for fast comparison during revocation walks.
+    /// Per-slot generation counters. The only copy: a `Cap` does not
+    /// carry its slot's generation.
     pub generations: [u16; CSPACE_SLOTS],    // 512 bytes
+
+    /// Number of times this CSpace was reset for a new owner; part of
+    /// every `CapId` naming one of its slots (INV-17).
+    pub epoch: u32,
 }
 ```
 
-Each `CSpace` is allocated in its own page (4 KB) at process spawn.
-The `generations` array is a small extension on top — total CSpace
-memory is 4.5 KB but rounds to 8 KB pages. (Phase 2+ optimization:
-pack the generation into the slot's `Cap.generation` field and free
-the separate array. Punt for now.)
+The slot array is one 4 KB page. The listing leaves out the derivation
+links added by ADR-006; the current layout and size are in the module
+docs of `wari-cap/src/cspace.rs`.
 
 ### 4.3 Kernel object catalog
 
