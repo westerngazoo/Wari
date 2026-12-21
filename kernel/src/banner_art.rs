@@ -48,8 +48,9 @@ pub const BANNER_ART: [&str; BANNER_LINES] = [
     "            b y   G O O S E T H R O P I C",
 ];
 
-// Compile-time guard (R5: no runtime assert on the boot path): every byte
-// is printable ASCII and every line fits BANNER_MAX_COLS.
+// Compile-time guard (no runtime assert on the boot path; a bad banner fails
+// the build, not the UART): every byte is printable ASCII and every line
+// fits BANNER_MAX_COLS.
 const _: () = {
     let mut i = 0;
     while i < BANNER_ART.len() {
