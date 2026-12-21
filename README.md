@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/goosethropic-goose-ink.svg" width="160" alt="Goosethropic goose mark">
+
 # 和力 · Wari
 
 ### Hé Lì — Harmonious Force
