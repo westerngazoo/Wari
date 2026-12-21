@@ -68,6 +68,7 @@ core::arch::global_asm!(include_str!("boot-r2s.S"));
 
 // Module skeleton — populated per the approved Phase-0 plan.
 mod abi;
+mod banner_art;
 mod board;
 mod boot;
 mod cap;

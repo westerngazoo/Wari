@@ -6,7 +6,9 @@
 //!
 //!   1. The banner string `"Wari v0 build"` appears within 3 seconds.
 //!   2. `"boot OK, hart 0"` appears on the same line.
-//!   3. The kernel halts (WFI loop) — we bound runtime at 5 seconds
+//!   3. The goose banner's last line (`"b y   G O O S E T H R O P I C"`)
+//!      appears before the build line (PM-118).
+//!   4. The kernel halts (WFI loop) — we bound runtime at 5 seconds
 //!      and kill QEMU; success is "banner seen before the timeout".
 //!
 //! The test is a Cargo integration test rather than a standalone
@@ -102,6 +104,13 @@ fn kernel_boots_and_prints_banner() {
     assert!(
         text.contains("boot OK, hart 0"),
         "banner suffix not found in QEMU stdout:\n--- begin ---\n{}\n--- end ---",
+        text,
+    );
+    let signature = text.find("b y   G O O S E T H R O P I C");
+    let build_line = text.find("Wari v0 build");
+    assert!(
+        matches!((signature, build_line), (Some(a), Some(b)) if a < b),
+        "goose banner signature missing or after the build line:\n--- begin ---\n{}\n--- end ---",
         text,
     );
 }

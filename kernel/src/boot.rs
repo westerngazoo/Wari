@@ -8,7 +8,7 @@
 //! Stage list:
 //!
 //!   1. `stage_uart`       — early console (allow panics to print)
-//!   2. `stage_banner`     — Wari logo + tagline, hart id, build info  ← landed
+//!   2. `stage_banner`     — Goosethropic goose + WARI, tagline, hart id, build info  ← landed
 //!   3. `stage_interrupts` — trap vector, PLIC, timer, SIE on
 //!   4. `stage_memory`     — physical page allocator + self-test
 //!   5. `stage_mmu`        — Sv39 page tables + `csrw satp`
@@ -20,42 +20,37 @@
 
 use crate::kprintln;
 
-/// Print the Wari boot banner — ASCII art + tagline + build/hart
-/// line. Called once from `kmain` immediately after UART init,
-/// before any other stage runs.
+/// Print the Wari boot banner — the goose and "WARI by GOOSETHROPIC" in
+/// ASCII art (`banner_art`) + tagline + build/hart line. Called once
+/// from `kmain` immediately after UART init, before any other stage runs.
 ///
 /// # Contract
 ///
 /// - Precondition: UART MMIO init has run; `kprintln!` is functional.
-/// - Postcondition: ~13 lines on the wire. Caller is responsible
-///   for any subsequent log lines.
+/// - Postcondition: ~35 lines on the wire (the art is
+///   `banner_art::BANNER_LINES`). Caller is responsible for any
+///   subsequent log lines.
 /// - Errors: none. UART writes are fire-and-forget; banner loss
 ///   under noisy boot is tolerable (downstream stages print their
 ///   own status, so the boot is still observable).
 ///
 /// # Format choice
 ///
-/// Pure-ASCII chakana (Andean stepped cross) for the art, UTF-8
+/// Pure-ASCII art (the Goosethropic goose over WARI), UTF-8
 /// for the tagline. Chosen because:
 ///   - ASCII art renders on every 8N1 terminal (minicom, screen,
 ///     picocom, putty, raw `cat /dev/ttyS0`)
-///   - The chakana is a real Wari/Inca symbol — visual identity
-///     anchored in the project name
+///   - The goose is the Goosethropic mark; the Andean identity stays in
+///     the project name and the docs (PM-118 logo direction)
 ///   - The tagline declares The Geese Collective's voice before
 ///     any technical content
 ///
-/// Cost: ~13 extra UART writes (sub-millisecond at 115,200 baud).
+/// Cost: ~1 KB on the wire, ~92 ms at 115,200 baud, once per boot.
 pub fn stage_banner(build: &str, hart_id: usize) {
     kprintln!();
-    kprintln!("        #####");
-    kprintln!("        #   #");
-    kprintln!("  ##### #   # #####");
-    kprintln!("  #               #");
-    kprintln!("  #      WARI     #");
-    kprintln!("  #               #");
-    kprintln!("  ##### #   # #####");
-    kprintln!("        #   #");
-    kprintln!("        #####");
+    for line in crate::banner_art::BANNER_ART {
+        kprintln!("{}", line);
+    }
     kprintln!();
     kprintln!("  Soberanía tecnológica, tierra y libertad.");
     kprintln!("                          — The Geese Collective");
