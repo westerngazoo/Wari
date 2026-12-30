@@ -20,9 +20,9 @@
 //!    errno where the case allows nothing else) and prints
 //!    `UNEXPECTED` otherwise; this test fails on that word, on a
 //!    function that printed nothing, on a Tier-1 fault and on a
-//!    panic. One instance also parks in `ipc_recv` with a buffer
-//!    outside its memory while the other sends to it, then twice
-//!    more with a sender waiting.
+//!    panic. The two instances also
+//!    meet on the Endpoint, one receiving with a buffer outside its
+//!    memory, which must cost the sender nothing (PM-133).
 //!
 //! 3. **A 129-parameter function runs.** A hand-assembled module whose
 //!    `_start` calls a function of 129 parameters (wasmi
@@ -60,13 +60,8 @@ const PROBES: usize = 2;
 /// Budget for one boot: about a hundred console lines per tenant.
 const WALLCLOCK: Duration = DEFAULT_WALLCLOCK;
 
-/// `kernel/src/sched`: nothing is runnable and the tenant left is
-/// blocked for good.
-const ABANDONED: &str = "1 tenant(s) permanently blocked";
-
-/// Senders left blocked for good by the receive refused above. Zero
-/// once PM-133 is fixed.
-const KNOWN_ABANDONED_SENDERS: usize = 1;
+/// `kernel/src/sched`: a tenant is left blocked for good.
+const ABANDONED: &str = "permanently blocked";
 
 /// Host functions only a signed Tier-2 module can import, with the
 /// reason none is swept here. Adding a name here is a decision, not a
@@ -200,32 +195,24 @@ fn every_tier1_host_function_survives_the_hostile_values() {
     );
     assert_eq!(
         text.matches("[sweep] done").count(),
-        PROBES - KNOWN_ABANDONED_SENDERS,
-        "each tenant must reach the end of the sweep (the stranded \
-         sender of PM-133 cannot):\n{text}",
+        PROBES,
+        "each tenant must reach the end of the sweep:\n{text}",
     );
 
-    // The rendezvous with an unreachable receive buffer. The parked
-    // receiver resumed (its line exists; it reads rc=0 today although
-    // its message was dropped, noted on PM-133) and its next receive,
-    // with a sender waiting, was refused (`E_INVAL`, -2) and runs on.
+    // PM-133: a receive refused for its buffer must leave the parked
+    // sender on the endpoint, so the next receive takes its message and
+    // nobody is left blocked.
+    for line in [
+        "[sweep] ipc_recv msg-max-no-sender rc=-2",
+        "[sweep] ipc_recv msg-max-sender-waiting rc=-2",
+        "[sweep] ipc_recv after-refusal rc=0",
+        "[sweep] ipc_send across-refused-receive rc=0",
+    ] {
+        assert!(text.contains(line), "missing `{line}`:\n{text}");
+    }
     assert!(
-        text.contains("[sweep] ipc_recv msg-max-parked rc="),
-        "the parked receiver never resumed:\n{text}",
-    );
-    assert!(
-        text.contains("[sweep] ipc_recv msg-max-sender-waiting rc=-2"),
-        "a receiver with an unreachable buffer was not refused:\n{text}",
-    );
-    // Known defect, PM-133: the receiver took the parked sender off
-    // the endpoint and then failed, so nothing can wake the sender.
-    // This pins today's behaviour so it cannot get worse unnoticed;
-    // the fix for PM-133 sets the constant to 0, and then both
-    // tenants reach `[sweep] done`.
-    assert_eq!(
-        text.matches(ABANDONED).count(),
-        KNOWN_ABANDONED_SENDERS,
-        "PM-133: the sender of a refused receive is stranded:\n{text}",
+        !text.contains(ABANDONED),
+        "a tenant was stranded on the endpoint:\n{text}",
     );
 
     // Every function printed at least one line. The two halves of the
