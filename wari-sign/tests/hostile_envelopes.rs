@@ -149,6 +149,8 @@ fn the_trusted_key_in_the_header_does_not_vouch_for_a_foreign_signature() {
 
 #[test]
 fn degenerate_headers_are_rejected() {
+    // The 0x00 / 0xFF headers are refused at the key comparison; only the
+    // zero-signature case below reaches `verify_strict`.
     let wasm = payload();
     for fill in [0x00u8, 0xFF] {
         let mut e = vec![fill; HEADER_LEN];

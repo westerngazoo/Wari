@@ -90,7 +90,8 @@ pub const HEADER_LEN: usize = PUBKEY_LEN + SIGNATURE_LEN;
 ///
 /// # Panics
 ///
-/// Never. No indexing, no `unwrap`: every conversion is fallible and
+/// Never. No `unwrap`, no arithmetic, no indexing: `split_at` is reached
+/// only after the length guard, and every conversion is fallible and
 /// returns the typed error (R5).
 ///
 /// # Prior art

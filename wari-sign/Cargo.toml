@@ -20,7 +20,6 @@ workspace = true
 wari-error = { path = "../wari-error" }
 ed25519-dalek = { version = "2", default-features = false }
 
-# The hostile-envelope tests sign their own envelopes with a key built
-# from a fixed seed. No production secret is ever read.
-[dev-dependencies]
-ed25519-dalek = { version = "2", default-features = false }
+# No dev-dependencies: the hostile-envelope tests sign their own
+# envelopes with `ed25519-dalek` (already above) and a key built from a
+# fixed seed. No production secret is ever read.
