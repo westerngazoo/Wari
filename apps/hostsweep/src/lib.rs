@@ -10,13 +10,25 @@
 //! test fails on any such line, and on a function with no line at all
 //! (the table-completeness guard lives there).
 //!
-//! The hostile values, for every argument a function has:
+//! The hostile values, for the arguments each function validates
+//! first (the others are only reached behind a cap the probe does not
+//! hold, see "Reach" below):
 //!
 //! - **slot / index**: 255 and 256 (the CSpace edge), `u32::MAX`;
 //! - **pointer**: `u32::MAX`, the last byte of linear memory, a
 //!   pointer whose buffer straddles the end of memory, and a
 //!   `ptr + len` that overflows `u32`;
 //! - **length / count**: 0 and `u32::MAX`.
+//!
+//! Reach. Both tenants are the shipped `hello` shape: stdout, exit,
+//! Net and one Endpoint cap, and no `EventLog` cap. So the slot cases
+//! of `cap_*`, `net_socket_*` and `ipc_*` are refused at their first
+//! check (an empty or out-of-range slot) and never reach their later
+//! arguments, and `event_read` is refused for want of its cap before
+//! it looks at its pointer (the cases pin that `E_PERM`, so a change
+//! shows). The cases that do get past the cap check are `fd_write`,
+//! `cap_lookup`, the `ring_*` pair, and `ipc_send`/`ipc_call` on the
+//! Endpoint. Reaching the rest needs a tenant holding those caps.
 //!
 //! Prior art: Syzkaller's per-syscall argument generators (typed
 //! "interesting values": boundaries, `-1`, unmapped pointers); the
@@ -80,6 +92,8 @@ enum Expect {
     Neg,
     /// Any non-zero value (`fd_write` answers a positive WASI errno).
     NonZero,
+    /// Exactly this value.
+    Is(i32),
     /// Anything: the case only has to return.
     Any,
 }
@@ -129,6 +143,7 @@ fn report(name: &str, case: &str, rc: i32, expect: Expect) {
     let ok = match expect {
         Expect::Neg => rc < 0,
         Expect::NonZero => rc != 0,
+        Expect::Is(want) => rc == want,
         Expect::Any => true,
     };
     write(if ok { b"\r\n" } else { b" UNEXPECTED\r\n" });
@@ -143,9 +158,17 @@ const HOSTILE_SLOTS: [(&str, u32); 3] =
 /// (`cap::boot::SLOT_IPC`).
 const SLOT_IPC: u32 = 3;
 
-/// Proc id of the instance that sends where the other waits with an
-/// unreachable buffer (`cap::boot::PROC_ID_TIER1_HELLO`).
-const SENDER_PROC: i32 = 2;
+/// Proc id of the instance that parks as the receiver
+/// (`cap::boot::PROC_ID_TIER1_HELLO`); the other one sends. The
+/// scheduler is cooperative and runs ids in ascending order, so this
+/// instance parks first.
+const RECEIVER_PROC: i32 = 2;
+
+/// `wari::` errno for an argument the kernel refuses.
+const E_INVAL: i32 = -2;
+
+/// `wari::` errno for a missing cap.
+const E_PERM: i32 = -1;
 
 /// Bytes in an IPC message (`ipc::MSG_BYTES`).
 const MSG_BYTES: usize = 40;
@@ -360,8 +383,9 @@ fn sweep_rings(last: u32) {
 }
 
 fn sweep_sockets() {
-    // The probe holds no Net cap, so none of these can succeed; none
-    // may block either (`net_socket_accept` is the one that could).
+    // No case below names a socket slot the probe owns or a valid
+    // (protocol, slot) pair, so none can succeed; none may block
+    // either (`net_socket_accept` is the one that could).
     for (case, slot) in HOSTILE_SLOTS {
         // SAFETY: extern host fns; the kernel validates every argument.
         unsafe {
@@ -502,44 +526,63 @@ fn sweep_misc(last: u32) {
             "event_read",
             "out-max",
             host::event_read(0, 0, u32::MAX),
-            Expect::Any,
+            Expect::Is(E_PERM),
         );
         report(
             "event_read",
             "out-last",
             host::event_read(0, 0, last),
-            Expect::Any,
+            Expect::Is(E_PERM),
         );
         report(
             "event_read",
             "out-straddle",
             host::event_read(0, 0, last - 7),
-            Expect::Any,
+            Expect::Is(E_PERM),
         );
     }
 }
 
-/// The receiver parks on `ipc_recv` with a buffer that is outside its
-/// linear memory; the other instance then sends it a valid message.
-/// Delivery writes into that buffer when the receiver resumes: it must
-/// fail without touching the kernel, and the receiver must run on.
+/// Two rendezvous whose receive buffer is outside linear memory.
+///
+/// The receiver (proc 2) parks in `ipc_recv` first. The sender (proc
+/// 3) then sends a valid message: delivery writes into the parked
+/// receiver's buffer when it resumes, and must fail without touching
+/// the kernel while the receiver runs on. The sender then sends again
+/// and parks, so when the receiver calls `ipc_recv` a second time a
+/// sender is already waiting: the receive is refused for its buffer,
+/// and what happens to that sender is the defect pinned by the test
+/// (PM-133).
 fn sweep_ipc_rendezvous() {
     let msg = [0u8; MSG_BYTES];
     // SAFETY: extern host fns; the kernel validates every argument.
     unsafe {
-        if host::proc_self() == SENDER_PROC {
-            report(
-                "ipc_send",
-                "to-receiver-with-bad-buffer",
-                host::ipc_send(SLOT_IPC, msg.as_ptr() as u32),
-                Expect::Any,
-            );
-        } else {
+        if host::proc_self() == RECEIVER_PROC {
             write(b"[sweep] ipc_recv parking with an unreachable buffer\r\n");
             report(
                 "ipc_recv",
                 "msg-max-parked",
                 host::ipc_recv(SLOT_IPC, u32::MAX),
+                Expect::Any,
+            );
+            report(
+                "ipc_recv",
+                "msg-max-sender-waiting",
+                host::ipc_recv(SLOT_IPC, u32::MAX),
+                Expect::Is(E_INVAL),
+            );
+        } else {
+            report(
+                "ipc_send",
+                "to-parked-receiver",
+                host::ipc_send(SLOT_IPC, msg.as_ptr() as u32),
+                Expect::Is(0),
+            );
+            write(b"[sweep] ipc_send parking for a receiver\r\n");
+            report(
+                "ipc_send",
+                "parked",
+                host::ipc_send(SLOT_IPC, msg.as_ptr() as u32),
                 Expect::Any,
             );
         }

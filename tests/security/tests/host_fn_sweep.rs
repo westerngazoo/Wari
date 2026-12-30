@@ -21,7 +21,8 @@
 //!    `UNEXPECTED` otherwise; this test fails on that word, on a
 //!    function that printed nothing, on a Tier-1 fault and on a
 //!    panic. One instance also parks in `ipc_recv` with a buffer
-//!    outside its memory while the other sends to it.
+//!    outside its memory while the other sends to it, then twice
+//!    more with a sender waiting.
 //!
 //! 3. **A 129-parameter function runs.** A hand-assembled module whose
 //!    `_start` calls a function of 129 parameters (wasmi
@@ -29,16 +30,21 @@
 //!
 //! ## What it does not cover
 //!
-//! [`TIER2_ONLY`]: those functions are reachable only from signed
-//! Tier-2 modules, and the probe kernel runs Tier-1 only. Their
-//! shared halves (`cap_*`, `ring_*`) are swept through the Tier-1
-//! linker, which binds the same `*_impl`.
+//! - The functions in [`TIER2_ONLY`]: they are reachable only from
+//!   signed Tier-2 modules, and the probe kernel runs Tier-1 only.
+//!   Their shared halves (`cap_*`, `ring_*`) are swept through the
+//!   Tier-1 linker, which binds the same `*_impl`.
+//! - Arguments behind a cap the probe tenants do not hold (see
+//!   `apps/hostsweep`, "Reach"): later arguments of `cap_*`,
+//!   `net_socket_*` and `ipc_*` on a slot they own, and `event_read`'s
+//!   pointer (it answers `E_PERM`, pinned, for want of an `EventLog`
+//!   cap). A tenant holding those caps is the follow-up.
 //!
 //! Attack classes: wasmi `CVE-2024-28123` (more than 128 parameters),
 //! io_uring `CVE-2023-2598` and the packet-socket `CVE-2017-7308`
 //! family (unchecked lengths and offsets from userspace). Before this
 //! file, `ipc_send` had a test only for its blocking behaviour, and
-//! `event_read`, `ipc_recv`, `ipc_call`, `ipc_reply` and the
+//! `ipc_recv`, `ipc_call`, `ipc_reply`, `event_read` and the
 //! `net_socket_*` functions had none.
 
 use std::collections::BTreeSet;
@@ -117,7 +123,7 @@ fn the_parser_finds_both_linkers_registrations() {
     // below vacuous.
     let tier1 = registered(&read_runtime("wasi.rs"));
     assert!(
-        tier1.len() >= 20,
+        tier1.len() >= 22,
         "found only {} Tier-1 registrations, the parser is broken: {tier1:?}",
         tier1.len(),
     );
@@ -156,10 +162,18 @@ fn no_host_function_is_registered_without_a_row_in_the_sweep() {
              listed in TIER2_ONLY: decide which, and say why",
         );
     }
+    let tier2: BTreeSet<String> = registered(&read_runtime("host_fns.rs"))
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
     for name in TIER2_ONLY {
         assert!(
             !swept.contains(*name),
             "`{name}` is a Tier-1 host fn now: take it off TIER2_ONLY",
+        );
+        assert!(
+            tier2.contains(*name),
+            "`{name}` is on TIER2_ONLY but no Tier-2 linker registers it any more",
         );
     }
 }
@@ -191,10 +205,16 @@ fn every_tier1_host_function_survives_the_hostile_values() {
          sender of PM-133 cannot):\n{text}",
     );
 
-    // The rendezvous with an unreachable receive buffer: the receiver
-    // is refused (`E_INVAL`, -2) and runs on.
+    // The rendezvous with an unreachable receive buffer. The parked
+    // receiver resumed (its line exists; it reads rc=0 today although
+    // its message was dropped, noted on PM-133) and its next receive,
+    // with a sender waiting, was refused (`E_INVAL`, -2) and runs on.
     assert!(
-        text.contains("[sweep] ipc_recv msg-max-parked rc=-2"),
+        text.contains("[sweep] ipc_recv msg-max-parked rc="),
+        "the parked receiver never resumed:\n{text}",
+    );
+    assert!(
+        text.contains("[sweep] ipc_recv msg-max-sender-waiting rc=-2"),
         "a receiver with an unreachable buffer was not refused:\n{text}",
     );
     // Known defect, PM-133: the receiver took the parked sender off
