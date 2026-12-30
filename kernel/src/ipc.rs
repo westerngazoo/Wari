@@ -370,7 +370,7 @@ pub fn ipc_recv_impl(
                 }
             };
             if let Err(e) = write_msg(caller, msg_ptr, &msg) {
-                return Ok(e);
+                return Ok(e); // unreachable after check_msg_buf; fail closed
             }
             // Sender's fate depends on why it waited: a `call`er is
             // promoted to await our reply; a plain `send`er is done.

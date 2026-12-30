@@ -20,9 +20,9 @@
 //!    errno where the case allows nothing else) and prints
 //!    `UNEXPECTED` otherwise; this test fails on that word, on a
 //!    function that printed nothing, on a Tier-1 fault and on a
-//!    panic. The two instances also
-//!    meet on the Endpoint, one receiving with a buffer outside its
-//!    memory, which must cost the sender nothing (PM-133).
+//!    panic. The two instances also meet on the Endpoint, one
+//!    receiving with a buffer outside its memory, which must cost the
+//!    sender nothing (PM-133).
 //!
 //! 3. **A 129-parameter function runs.** A hand-assembled module whose
 //!    `_start` calls a function of 129 parameters (wasmi

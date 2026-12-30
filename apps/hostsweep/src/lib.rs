@@ -475,8 +475,8 @@ fn sweep_ipc(last: u32) {
     }
     // A valid Endpoint cap with an unreachable message: the send-like
     // calls read the message before they can block, so each must be
-    // refused, not parked. (`ipc_recv` reads nothing until a sender
-    // arrives; that case is `sweep_ipc_rendezvous`.)
+    // refused, not parked. (`ipc_recv` checks its buffer the same way;
+    // its cases are in `sweep_ipc_rendezvous`.)
     // SAFETY: extern host fns; the kernel validates every argument.
     unsafe {
         report(
