@@ -1,0 +1,21 @@
+[package]
+name = "wari-hostsweep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Adversarial Tier-1 probe for the QEMU security harness: calls every Tier-1 host function with the same hostile argument values and reports what each returned."
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+strip = true
