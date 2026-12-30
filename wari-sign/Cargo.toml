@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "wari-sign"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+# Pure logic. `#![cfg_attr(not(test), no_std)]` keeps it no_std for the
+# kernel build; the test profile links std so `cargo test -p wari-sign`
+# runs on host. `ed25519-dalek` moved here from the kernel crate (same
+# version, same `default-features = false`): the verifier is the only
+# place that links it. `wari-error` supplies the one error taxonomy
+# (`KernelError::BadWasm`) the kernel already returns for a bad module.
+[dependencies]
+wari-error = { path = "../wari-error" }
+ed25519-dalek = { version = "2", default-features = false }
+
+# The hostile-envelope tests sign their own envelopes with a key built
+# from a fixed seed. No production secret is ever read.
+[dev-dependencies]
+ed25519-dalek = { version = "2", default-features = false }

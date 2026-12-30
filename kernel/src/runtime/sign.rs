@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Tier-2 signed-envelope verifier (INV-13).
+//! Tier-2 signed-envelope verifier (INV-13): the kernel's trust root and
+//! a shim over `wari-sign`.
+//!
+//! The verification logic lives in the pure `wari-sign` crate so it is
+//! attacked from the host (`wari-sign/tests/hostile_envelopes.rs`,
+//! PM-128); what stays here is the one thing only the kernel image
+//! decides: which public key it trusts. Same shim pattern as
+//! `error.rs` and `mem/page_alloc.rs`.
 //!
 //! The kernel carries one compiled-in ed25519 public key
 //! (`ACCEPTED_PUBKEY`), selected at build time: the production key by
@@ -47,18 +54,9 @@
 #![allow(dead_code)]
 #![allow(clippy::doc_lazy_continuation)]
 
-use ed25519_dalek::{Signature, VerifyingKey};
-
 use crate::error::KernelError;
 
-/// Length of the public-key field in the envelope.
-pub const PUBKEY_LEN: usize = 32;
-
-/// Length of the signature field in the envelope.
-pub const SIGNATURE_LEN: usize = 64;
-
-/// Total fixed header length.
-pub const HEADER_LEN: usize = PUBKEY_LEN + SIGNATURE_LEN;
+use wari_sign::PUBKEY_LEN;
 
 /// Compiled-in accepted public key — the trust root of INV-13.
 ///
@@ -111,34 +109,5 @@ pub const DEV_KEYS: bool = cfg!(feature = "dev-keys");
 /// INV-13: every Tier-2 instance reachable by the runtime has passed
 /// this verification step in this boot.
 pub fn verify(envelope: &[u8]) -> Result<&[u8], KernelError> {
-    if envelope.len() < HEADER_LEN {
-        return Err(KernelError::BadWasm);
-    }
-
-    let (header, wasm_bytes) = envelope.split_at(HEADER_LEN);
-    let (pubkey_bytes, sig_bytes) = header.split_at(PUBKEY_LEN);
-
-    // Pubkey must match the compiled-in trust root.
-    if pubkey_bytes != ACCEPTED_PUBKEY {
-        return Err(KernelError::BadWasm);
-    }
-
-    // Reconstruct typed key + signature from the raw bytes.
-    let pubkey_array: [u8; PUBKEY_LEN] =
-        pubkey_bytes.try_into().map_err(|_| KernelError::BadWasm)?;
-    let sig_array: [u8; SIGNATURE_LEN] = sig_bytes.try_into().map_err(|_| KernelError::BadWasm)?;
-
-    let verifying_key =
-        VerifyingKey::from_bytes(&pubkey_array).map_err(|_| KernelError::BadWasm)?;
-    let signature = Signature::from_bytes(&sig_array);
-
-    // `verify_strict`, not `verify`: it also rejects small-order keys
-    // and non-canonical signature encodings, so one message has one
-    // accepted signature (dalek docs; Chalkias et al., "Taming the
-    // many EdDSAs", 2020).
-    verifying_key
-        .verify_strict(wasm_bytes, &signature)
-        .map_err(|_| KernelError::BadWasm)?;
-
-    Ok(wasm_bytes)
+    wari_sign::verify_with(&ACCEPTED_PUBKEY, envelope)
 }

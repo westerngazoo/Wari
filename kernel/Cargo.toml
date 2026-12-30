@@ -42,7 +42,10 @@ wari-validate = { path = "../wari-validate" }
 # emission cannot drift.
 wari-driver-iface = { path = "../driver-iface" }
 wasmi = { version = "=0.32.3", default-features = false }
-ed25519-dalek = { version = "2", default-features = false }
+# Pure envelope verifier (INV-13), host-attacked in its own crate;
+# kernel/src/runtime/sign.rs shims it and owns the trust root. It carries
+# `ed25519-dalek`, which no longer appears in this manifest.
+wari-sign = { path = "../wari-sign" }
 
 [features]
 default = []
