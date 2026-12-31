@@ -39,6 +39,8 @@ graph TB
     from `kernel/src/sched/`; the kernel keeps a re-export shim)
   - `wari-cap` — static caps table + Tier/ModuleId (first extracted
     slice; the dynamic cap modules follow per the extraction RFC)
+  - `wari-sign` — Tier-2 signed-envelope verifier (INV-13), attacked
+    bit by bit in `wari-sign/tests/hostile_envelopes.rs`
   - `kernel/src/ipc.rs` — rendezvous state machine (mostly pure)
 
 **Rule**: if a pure module grows `unsafe` or MMIO, split — pure stays

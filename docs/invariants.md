@@ -1020,6 +1020,15 @@ rather than weakening it.
 **Consequence**: every `Tier::Two` instance reachable by the runtime
 has passed signature check in this boot.
 
+**Where it is attacked** (PM-128): the check is `wari_sign::verify_with`
+(pure crate; `kernel/src/runtime/sign.rs` only supplies `ACCEPTED_PUBKEY`).
+`wari-sign/tests/hostile_envelopes.rs` runs on the host: every
+truncation, every single bit of the envelope, trailing bytes, a
+signature moved to another payload or signer, a non-canonical S, a
+small-order trusted key, and a seeded mutation loop whose only accepted
+input is the original. `tests/security/tests/signing_key_custody.rs`
+covers the kernel wiring under QEMU.
+
 **When this breaks**: Phase 1 adds pubkey registries and signed
 manifests (INV-11's full form). Phase 0's single-pubkey fast path is
 replaced.
@@ -1122,7 +1131,7 @@ is INV-32.
 | `kernel/src/runtime/heap.rs` (`alloc`, `dealloc`) | `static mut SMALL_INDEX` take/free through a raw pointer | INV-1, INV-12 | Single-hart pool bookkeeping; `free` refuses an index not taken |
 | `kernel/src/runtime/heap.rs` (`room_to_suspend`, `small_blocks_in_use`) | `static mut SMALL_INDEX` count read | INV-1, INV-12 | Single-hart read, no reference outlives the call |
 | `kernel/src/runtime/tier1_pool.rs` (`note_ipc_block`) | `static mut IPC_BLOCKS` increment              | INV-1        | Scheduler step path only, never from an interrupt handler |
-| `kernel/src/runtime/sign.rs` (`verify`) | ed25519 verify of envelope vs. `ACCEPTED_PUBKEY`                   | INV-13       | First gate before any Tier-2 wasmi parse |
+| `kernel/src/runtime/sign.rs` (`verify` → `wari_sign::verify_with`) | ed25519 verify of envelope vs. `ACCEPTED_PUBKEY`                   | INV-13       | First gate before any Tier-2 wasmi parse |
 | `kernel/src/mmio/dma_mem.rs` (`claim`, `write_desc`, `read_desc`) | `static mut STATE` read/write (ring owner, entry count) | INV-1 | Single-hart host-fn context; raw pointers only, no reference to the static |
 | `kernel/src/mmio/dma_mem.rs` (`store`, `read_desc`, `claim`) | Volatile 64-bit access to `static mut MEM` (kernel-owned DMA descriptor tables) | INV-1, INV-25 | Bounds and alignment by construction; volatile because the device reads this memory |
 | `kernel/src/mmio/dma_mem.rs` (`is_claimed`, `owned`) | `static mut STATE` read; address-of `MEM` | INV-1 | Single-hart host-fn context; Copy read, no reference to the static |
