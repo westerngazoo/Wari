@@ -160,67 +160,75 @@ pub const fn virtq_desc(pa: u64, len: u32, dir: RingDir) -> [u8; DESC_SIZE] {
     ]
 }
 
-/// The `(addr, len)` a VirtIO descriptor names — the inverse of
-/// [`virtq_desc`] for those two fields.
-///
-/// ```
-/// use wari_validate::dma::{virtq_desc, virtq_desc_span, RingDir};
-/// let d = virtq_desc(0x8000_1000, 1536, RingDir::DeviceWrites);
-/// assert_eq!(virtq_desc_span(&d), (0x8000_1000, 1536));
-/// assert_eq!(virtq_desc_span(&[0; 16]), (0, 0)); // a cleared descriptor
-/// ```
-pub const fn virtq_desc_span(desc: &[u8; DESC_SIZE]) -> (u64, u32) {
-    (
-        u64::from_le_bytes([
-            desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7],
-        ]),
-        u32::from_le_bytes([desc[8], desc[9], desc[10], desc[11]]),
-    )
-}
-
-/// May a descriptor currently naming `(old_pa, old_len)` be re-aimed
-/// at `(new_pa, new_len)`, with all of them inside the physical span
-/// `[mem_pa, mem_pa + mem_len)` of the driver's linear memory?
+/// Every address and length one VirtIO descriptor has named since its
+/// ring was claimed, reduced to what containment needs.
 ///
 /// A descriptor is rewritten while the device may be reading it, and
-/// a 16-byte descriptor is neither written nor necessarily read in
-/// one step. Whatever the kernel does, a reader can pair the address
-/// from one version with the length from the other. So a re-aim is
-/// accepted only when **both mixtures** — old address with new
-/// length, new address with old length — also stay inside the
-/// driver's memory. A cleared descriptor (`old_len == 0`) names
-/// nothing and mixes safely with anything valid.
-///
-/// The caller has already checked the new span on its own.
+/// its 16 bytes are neither written nor necessarily read in one step.
+/// Whatever the kernel does, a reader can pair the address of one
+/// version with the length of another — and not only of the previous
+/// one: a slow read can straddle several rewrites. So a re-aim is
+/// accepted only if **any** address the descriptor has named, with
+/// **any** length it has named, stays inside the driver's memory.
+/// Comparing just the old and new versions is not enough: aim a short
+/// buffer at the end, a short one at the start, then a long one at
+/// the start, and each step passes while the first address with the
+/// last length runs off the end.
 ///
 /// ```
-/// use wari_validate::dma::reaim_keeps_mixtures_inside;
+/// use wari_validate::dma::DescExtent;
 /// const BASE: u64 = 0x8000_0000;
 /// const LEN: usize = 0x1_0000;
-/// // First use of a cleared descriptor.
-/// assert!(reaim_keeps_mixtures_inside(0, 0, BASE + 0x100, 1536, BASE, LEN));
-/// // Re-arming the same buffer, and moving between mid-memory buffers.
-/// assert!(reaim_keeps_mixtures_inside(BASE + 0x100, 1536, BASE + 0x100, 1536, BASE, LEN));
-/// assert!(reaim_keeps_mixtures_inside(BASE + 0x100, 64, BASE + 0x800, 1536, BASE, LEN));
-/// // A one-byte buffer at the very end, after a long one at the start:
-/// // new address + old length would run off the end.
-/// assert!(!reaim_keeps_mixtures_inside(BASE, 0x1_0000, BASE + 0xFFFF, 1, BASE, LEN));
-/// // And the mirror image: old address + new length.
-/// assert!(!reaim_keeps_mixtures_inside(BASE + 0xFFFF, 1, BASE, 0x1_0000, BASE, LEN));
+/// // Re-arming one buffer, or moving between buffers, is fine.
+/// let e = DescExtent::EMPTY.admit(BASE + 0x100, 1536, BASE, LEN).unwrap();
+/// assert!(e.admit(BASE + 0x800, 1536, BASE, LEN).is_some());
+/// // Short at the end, then short at the start...
+/// let e = DescExtent::EMPTY.admit(BASE + 0xFFF0, 16, BASE, LEN).unwrap();
+/// let e = e.admit(BASE, 16, BASE, LEN).unwrap();
+/// // ...then a long one at the start would mix with the first address.
+/// assert!(e.admit(BASE, 1536, BASE, LEN).is_none());
 /// ```
-pub const fn reaim_keeps_mixtures_inside(
-    old_pa: u64,
-    old_len: u32,
-    new_pa: u64,
-    new_len: u32,
-    mem_pa: u64,
-    mem_len: usize,
-) -> bool {
-    if old_len == 0 {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescExtent {
+    /// Lowest address named; `u64::MAX` before the first.
+    min_pa: u64,
+    /// Highest address named.
+    max_pa: u64,
+    /// Longest length named.
+    max_len: u32,
+}
+
+impl DescExtent {
+    /// A descriptor that has named nothing since its ring was claimed.
+    pub const EMPTY: Self = Self {
+        min_pa: u64::MAX,
+        max_pa: 0,
+        max_len: 0,
+    };
+
+    /// The extent after also naming `[pa, pa + len)`, or `None` if
+    /// some address so far paired with some length so far would leave
+    /// `[mem_pa, mem_pa + mem_len)`. On `None` the descriptor must
+    /// not be rewritten and the old extent stays.
+    ///
+    /// The caller has already checked the new span on its own.
+    /// Never panics; overflowing spans are outside.
+    pub const fn admit(self, pa: u64, len: u32, mem_pa: u64, mem_len: usize) -> Option<Self> {
+        let next = Self {
+            min_pa: if pa < self.min_pa { pa } else { self.min_pa },
+            max_pa: if pa > self.max_pa { pa } else { self.max_pa },
+            max_len: if len > self.max_len {
+                len
+            } else {
+                self.max_len
+            },
+        };
+        if next.min_pa >= mem_pa && pa_span_inside(next.max_pa, next.max_len, mem_pa, mem_len) {
+            Some(next)
+        } else {
+            None
+        }
     }
-    pa_span_inside(old_pa, new_len, mem_pa, mem_len)
-        && pa_span_inside(new_pa, old_len, mem_pa, mem_len)
 }
 
 /// Is `[pa, pa + len)` inside `[mem_pa, mem_pa + mem_len)`? Checked
@@ -513,62 +521,48 @@ mod tests {
     }
 
     #[test]
-    fn reaim_accepts_what_the_driver_does_and_refuses_edge_mixtures() {
+    fn extent_accepts_what_the_driver_does_and_refuses_edge_mixtures() {
         const BASE: u64 = 0x8000_0000;
         const LEN: usize = 0x11_0000; // 17 pages, as the net driver has
         let buf = |i: u64| BASE + 0x2_0000 + i * 1536;
+        let admit = |e: DescExtent, pa, len| e.admit(pa, len, BASE, LEN);
         // RX: every buffer the same size, re-armed in place.
-        assert!(reaim_keeps_mixtures_inside(
-            buf(3),
-            1536,
-            buf(3),
-            1536,
-            BASE,
-            LEN
-        ));
+        let rx = admit(DescExtent::EMPTY, buf(3), 1536).unwrap();
+        assert_eq!(admit(rx, buf(3), 1536), Some(rx));
         // TX: one descriptor, varying buffers and lengths.
-        assert!(reaim_keeps_mixtures_inside(
-            buf(0),
-            42,
-            buf(5),
-            1514,
-            BASE,
-            LEN
-        ));
-        assert!(reaim_keeps_mixtures_inside(
-            buf(5),
-            1514,
-            buf(0),
-            42,
-            BASE,
-            LEN
-        ));
-        // An old descriptor that somehow names memory below the base
-        // (the memory moved) makes every re-aim to a real length unsafe.
-        assert!(!reaim_keeps_mixtures_inside(
-            BASE - 16,
-            64,
-            buf(0),
-            64,
-            BASE,
-            LEN
-        ));
+        let tx = admit(DescExtent::EMPTY, buf(0), 42).unwrap();
+        let tx = admit(tx, buf(5), 1514).unwrap();
+        assert!(admit(tx, buf(0), 42).is_some());
+        // Memory moved: an address left below the base poisons the
+        // descriptor until the ring is claimed again.
+        let old = admit(DescExtent::EMPTY, buf(0), 64).unwrap();
+        assert!(old.admit(buf(1), 64, buf(1), LEN).is_none());
         // Overflowing spans are outside, not wrapped.
-        assert!(!reaim_keeps_mixtures_inside(
-            u64::MAX,
-            8,
-            buf(0),
-            8,
-            BASE,
-            LEN
-        ));
+        assert!(admit(DescExtent::EMPTY, u64::MAX, 8).is_none());
     }
 
     #[test]
-    fn desc_span_round_trips_the_encoding() {
-        for (pa, len) in [(0u64, 0u32), (0x8000_1000, 1536), (u64::MAX, u32::MAX)] {
-            let d = virtq_desc(pa, len, RingDir::DeviceReads);
-            assert_eq!(virtq_desc_span(&d), (pa, len));
+    fn no_two_admitted_rewrites_can_be_mixed_out_of_memory() {
+        const BASE: u64 = 0x1000;
+        const LEN: usize = 64;
+        let end = BASE + LEN as u64;
+        // Every in-range span, in an order that walks all over the
+        // memory: whatever is admitted, every address admitted so far
+        // with every length admitted so far stays inside.
+        let mut extent = DescExtent::EMPTY;
+        let (mut addrs, mut lens) = (Vec::new(), Vec::new());
+        for i in 0..2000u64 {
+            let off = (i * 37) % LEN as u64;
+            let len = 1 + ((i * 11) % (LEN as u64 - off)) as u32;
+            if let Some(next) = extent.admit(BASE + off, len, BASE, LEN) {
+                extent = next;
+                addrs.push(BASE + off);
+                lens.push(u64::from(len));
+            }
+        }
+        assert!(!addrs.is_empty());
+        for a in &addrs {
+            assert!(lens.iter().all(|l| a + l <= end));
         }
     }
 
