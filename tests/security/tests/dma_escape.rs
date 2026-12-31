@@ -9,16 +9,18 @@
 //! and the kernel (`cap::dma::nic_dma_set_buf_impl`) validates the
 //! span and the descriptor index before writing the address into the
 //! descriptor, which lives in kernel memory. During `init_virtio` the
-//! real driver makes nine attempts that must be refused and logs the
+//! real driver makes ten attempts that must be refused and logs the
 //! kernel's answer to each: a span that starts past the end of memory
 //! (`DMAo`), a descriptor index past the ring (`DMAi`), a span whose
 //! length runs off the end (`DMAl`), raising the queue size register
 //! (`DMAq`), accepting a feature that changes the ring layout
 //! (`DMAf`) and the four GMAC ring operations on this VirtIO board
-//! (`DMAg`, `DMAh`, `DMAj`, `DMAu`).
+//! (`DMAg`, `DMAh`, `DMAj`, `DMAu`), and the third of three re-aims of
+//! one descriptor, whose length a slow device read could pair with
+//! the first address (`DMAm`).
 //! If any were accepted the driver refuses to bring the
 //! device up, so the network coming up is itself evidence that all
-//! nine refusals happened.
+//! ten refusals happened.
 //!
 //! The pure decisions (`wari_validate::dma`) carry their own truth
 //! tables on the host; this test proves the boundary end to end on
@@ -53,6 +55,9 @@ const TAG_DMA_GMAC: &str = "tag=0x444d4167";
 const TAG_DMA_GKICK: &str = "tag=0x444d4168";
 const TAG_DMA_GREWIND: &str = "tag=0x444d416a";
 const TAG_DMA_GSTATUS: &str = "tag=0x444d4175";
+/// 'DMAm' — a re-aim that mixes out of memory with an earlier
+/// version of the descriptor, not the previous one.
+const TAG_DMA_MIX: &str = "tag=0x444d416d";
 /// `cap::syscall::E_INVAL` (-2) as the kernel prints it.
 const E_INVAL_HEX: &str = "val=0xfffffffe";
 
@@ -75,6 +80,7 @@ fn dma_outside_linmem_is_refused() {
         TAG_DMA_GKICK,
         TAG_DMA_GREWIND,
         TAG_DMA_GSTATUS,
+        TAG_DMA_MIX,
     ] {
         let line = text
             .lines()

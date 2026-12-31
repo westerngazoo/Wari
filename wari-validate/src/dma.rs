@@ -211,6 +211,9 @@ impl DescExtent {
     /// `[mem_pa, mem_pa + mem_len)`. On `None` the descriptor must
     /// not be rewritten and the old extent stays.
     ///
+    /// The zeroed descriptor left by the claim is not part of the
+    /// extent. A torn read could pair its address 0 with the first
+    /// length; on QEMU `virt` that is not RAM.
     /// The caller has already checked the new span on its own.
     /// Never panics; overflowing spans are outside.
     pub const fn admit(self, pa: u64, len: u32, mem_pa: u64, mem_len: usize) -> Option<Self> {

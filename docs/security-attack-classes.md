@@ -31,6 +31,11 @@ attack its name describes, so none counts as coverage here:
 suite says nothing about a `memory.grow` bomb, a malformed module, a
 forbidden import or an out-of-bounds load (PM-138).
 
+Some other files are positive or structural checks (for instance
+`dma_kernel_rings.rs`, `ring_drain_binding.rs` and
+`cap_register_handle.rs`): they guard a property by construction and
+send nothing hostile, so they are not listed as coverage either.
+
 ## Summary
 
 | # | Class | Status |
@@ -40,7 +45,7 @@ forbidden import or an out-of-bounds load (PM-138).
 | 3 | Resource exhaustion | Partial |
 | 4 | Integer overflow or signedness | Partial |
 | 5 | Residual state across tenants | Open |
-| 6 | Validator differs from executor | Partial |
+| 6 | Validator differs from executor | **Open** |
 | 7 | Races and double fetch | Partial |
 | 8 | Side channels | Out of scope |
 | 9 | Missing authentication, confused deputy | Partial |
@@ -55,8 +60,7 @@ OpenSBI CVE-2025-63913.
 
 **Covered by:** `host_fn_sweep.rs` (every Tier-1 host function with the
 same hostile values, and a guard that fails when a host function is
-registered without a row), `dma_escape.rs`, `dma_kernel_rings.rs`,
-`ring_drain_binding.rs`.
+registered without a row) and `dma_escape.rs`.
 
 **Missing:** the Tier-2-only host functions (`mmio_*`, `nic_*`,
 `notification_*`, `drv_*`), which need a probe loaded as a signed
@@ -73,7 +77,6 @@ fixed).
 
 **Covered by:** slot generations (INV-17), the per-CSpace epoch in
 `CapId` and its host properties against an oracle (`wari-cap`),
-`ipc_badge_forgery.rs`, `cap_register_handle.rs`,
 `socket_cap_lifetime.rs`.
 
 **Missing:** nothing reuses a proc id yet. The kernel teardown that
@@ -87,8 +90,7 @@ kernel work, fuel bypasses.
 
 **Covered by:** `fuel_exhaustion.rs`,
 `recursion_bomb.rs`, `cap_chain_revoke.rs`, `ipc_block_no_leak.rs`,
-`wasmi_stack_growth.rs`, `wasmi_block_alloc.rs`,
-`socket_release_on_fault.rs`.
+`wasmi_stack_growth.rs`, `socket_release_on_fault.rs`.
 
 **Open:** a recursion bomb costs about 4 MiB of kernel heap that is
 never recovered (PM-123, pinned as a ceiling). A tenant that exits or
@@ -119,12 +121,12 @@ travels with PM-111 (harness block PM-126).
 
 *Examples:* eBPF verifier bugs, Cranelift CVE-2023-26489.
 
-**Covered by:** the `fuzz_wasm_validator` target and the AOT engine's
-differential tests on the host.
-
-**Missing:** parity between wasmi and the AOT engine is not part of the
-security harness. It becomes a gate before the AOT engine runs tenant
-code on the board.
+**Open.** Nothing compares what the validator accepts with what
+executes. The `fuzz_wasm_validator` target only checks that
+`Module::new` does not panic, and it is run by hand. There is no
+differential test between wasmi and the AOT engine yet (it is milestone
+M0 of [`aot-build-plan.md`](aot-build-plan.md)); it has to exist before
+the AOT engine runs tenant code on the board.
 
 ## 7. Races and double fetch
 
@@ -146,7 +148,11 @@ drivers.
 **Fixed:** a VirtIO descriptor re-aimed twice could be read as the
 first address with the last length, outside the driver's memory. The
 kernel now bounds every address a descriptor has named together with
-every length it has named (`DescExtent`, tested in `wari-validate`).
+every length it has named since the claim (`DescExtent`, tested in
+`wari-validate` and on the real driver by `dma_escape.rs`). The zeroed
+descriptor left by the claim is not counted: a torn read could still
+pair address 0 with a first length, which on QEMU is not RAM but is low
+MMIO space.
 It needed a malicious signed driver and a device read straddling two
 host calls.
 
@@ -177,8 +183,11 @@ confidentiality against timing.
 *Examples:* QNX `qconn`, Thunderclap (DMA).
 
 **Covered by:** signed Tier-2 modules (INV-13), `signing_key_custody.rs`,
+`ipc_badge_forgery.rs`,
 `signature_tamper.rs`, the `wari-sign` hostile-envelope tests,
-`dma_escape.rs`, `no_physical_base.rs`, `tier2_no_reentry.rs`.
+`dma_escape.rs`. `no_physical_base.rs` (it inspects the signed
+artifacts) and `tier2_no_reentry.rs` (a source review of one host-side
+rule) are checks, not runtime attacks.
 
 **Open:** there is no IOMMU on this board; DMA safety rests on the
 kernel owning the descriptor addresses. The `dev-keys` feature accepts

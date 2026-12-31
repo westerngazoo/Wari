@@ -17,8 +17,9 @@
 //! it, segments can be injected into a connection blind.
 //!
 //! The fix needs an entropy source, which is the architect's decision
-//! (tracked on the PM). Once the driver is seeded, this assertion
-//! flips to `assert_ne!`.
+//! (PM-136). Once the driver is seeded this assertion flips to
+//! `assert_ne!`, which shows the value changes between boots and
+//! nothing more: a weak, clock-based seed would pass it too.
 
 use std::time::Duration;
 
