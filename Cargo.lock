@@ -950,7 +950,6 @@ dependencies = [
 name = "wari-kernel"
 version = "0.0.1"
 dependencies = [
- "ed25519-dalek",
  "wari-abi",
  "wari-cap",
  "wari-driver-iface",
@@ -959,6 +958,7 @@ dependencies = [
  "wari-ipc",
  "wari-mem",
  "wari-sched",
+ "wari-sign",
  "wari-validate",
  "wasmi",
 ]
@@ -993,6 +993,14 @@ name = "wari-security-tests"
 version = "0.0.1"
 dependencies = [
  "wasmi",
+]
+
+[[package]]
+name = "wari-sign"
+version = "0.0.1"
+dependencies = [
+ "ed25519-dalek",
+ "wari-error",
 ]
 
 [[package]]

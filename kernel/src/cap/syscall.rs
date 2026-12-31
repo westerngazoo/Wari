@@ -45,9 +45,7 @@ use super::cspace::{CSPACE_SLOTS, MAX_PROCS};
 use super::reg::RegEntry;
 use super::revoke::{delete, inc_refcount, insert, revoke, take_capless_socket};
 use super::storage::{cspaces, object_pools, reg_tables};
-use super::types::{
-    Cap, CapId, ObjectKind, CAP_RIGHTS_PHASE_1B_MASK, CAP_RIGHT_READ, CAP_RIGHT_WRITE,
-};
+use super::types::{Cap, ObjectKind, CAP_RIGHTS_PHASE_1B_MASK, CAP_RIGHT_READ, CAP_RIGHT_WRITE};
 use wari_abi::reg::REG_SLOTS;
 
 // ─────────────────────────────────────────────────────────────────
@@ -249,8 +247,7 @@ pub fn cap_mint_impl(
         if !cs[proc_id as usize].accepts_a_cap(target_slot) {
             return E_INVAL;
         }
-        let gen = cs[proc_id as usize].generation(parent_slot);
-        let id = CapId::new(proc_id, parent_slot, gen);
+        let id = cs[proc_id as usize].cap_id(proc_id, parent_slot);
         (parent, id)
     };
 
@@ -299,7 +296,7 @@ pub fn cap_copy_impl(proc_id: u8, src_slot: u32, target_slot: u32) -> i32 {
     let copied = {
         let space = &cspaces()[proc_id as usize];
         let src = space.get(src_slot);
-        let src_id = CapId::new(proc_id, src_slot, space.generation(src_slot));
+        let src_id = space.cap_id(proc_id, src_slot);
         match Cap::derive(&src, src_id, src.rights, src.badge) {
             Ok(c) => c,
             Err(_) => return E_INVAL,
@@ -1014,8 +1011,7 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
             crate::kdebug!(net, "-> E_PERM (target slot occupied or retired)");
             return E_PERM;
         }
-        let gen = cs[proc_id as usize].generation(SLOT_NET);
-        (cap, CapId::new(proc_id, SLOT_NET, gen))
+        (cap, cs[proc_id as usize].cap_id(proc_id, SLOT_NET))
     };
     crate::kdebug!(net, "cap check ok, calling driver...");
 
@@ -1063,7 +1059,6 @@ pub fn net_socket_create_impl(proc_id: u8, proto: u32, slot_for_cap: u32) -> i32
     let cap = Cap {
         badge: 0,
         parent: parent_id,
-        generation: 0, // set by `insert`
         pool_index: socket_pool_idx,
         kind: ObjectKind::Socket,
         rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE,

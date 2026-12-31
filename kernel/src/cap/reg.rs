@@ -31,6 +31,10 @@ pub const REG_SLOTS_USIZE: usize = REG_SLOTS as usize;
 /// registration**; the hot path (PR-2) compares it against the slot's
 /// current generation, so any revoke/delete/reuse (which bumps the
 /// generation, INV-17) invalidates this entry automatically.
+///
+/// The CSpace's epoch is **not** recorded. Generations restart at 0
+/// when a proc id gets a new owner, so this table must be cleared when
+/// its process dies, before the id is reused (INV-17, "Still open").
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RegEntry {

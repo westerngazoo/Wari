@@ -191,7 +191,6 @@ fn install_authority(
         Cap {
             badge: 0,
             parent: CapId::ROOT,
-            generation: 0,
             pool_index,
             kind,
             rights,
@@ -225,7 +224,7 @@ fn grant(
 ) -> Result<(), KernelError> {
     let kernel = &cs[PROC_ID_KERNEL as usize];
     let parent = kernel.get(authority);
-    let id = CapId::new(PROC_ID_KERNEL, authority, kernel.generation(authority));
+    let id = kernel.cap_id(PROC_ID_KERNEL, authority);
     let child = Cap::derive(&parent, id, rights, badge)?;
     wari_cap::revoke::insert(cs, proc_id, slot, child)?;
     inc_refcount(child.kind, child.pool_index);
