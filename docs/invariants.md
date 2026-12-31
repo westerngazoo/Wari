@@ -348,12 +348,20 @@ guarantee; the Phase 2+ SMP migration revisits this invariant.
 
 ### INV-17 · Generation-Counter Anti-ABA *(Phase 1b)*
 
-> Every CSpace slot has a 16-bit generation counter that
-> monotonically increases on each transition occupied → empty →
-> occupied. A child cap's `parent` field names its parent by slot
+> Every CSpace slot has a 16-bit generation counter that, for as
+> long as the CSpace has the same owner, monotonically increases on
+> each transition occupied → empty → occupied. A child cap's `parent` field names its parent by slot
 > *and* generation, so a cap later minted into the same slot (at
 > generation `N+1`) is never mistaken for the parent of a child that
 > named generation `N`: its revoke does not sweep that child.
+>
+> Every CSpace also has an **epoch**: the number of processes that
+> owned it before the current one. A `CapId` carries it next to the
+> slot and the generation (`epoch:32 | generation:16 | proc:8 |
+> slot:8`), so a reference taken under one owner of a proc id never
+> matches a cap of the next owner, even at the same slot and the same
+> generation. That is what allows the generations to start at 0 again
+> for each owner.
 >
 > Deleting a cap does **not** leave its children pointing at the
 > bumped slot: `wari_cap::revoke::delete` first hands them to the
@@ -380,9 +388,15 @@ derived from the new occupant) are structurally impossible.
 both `delete` (single cap: `cap_delete`, and the Socket-cap drop of
 `net_socket_close` and tenant teardown) and `revoke` (the cascade) go
 through. `delete` hands the children up before it bumps. The
-generation comparison is in `wari_cap::revoke::insert`: a parent
-reference must name the slot at its current generation, so a stale
-`CapId` never becomes a parent and no orphan is ever placed. Host tests
+comparison is in `wari_cap::revoke::insert`: a parent reference must
+equal `CSpace::cap_id` of the slot it names — current generation and
+current epoch — so a stale `CapId` never becomes a parent and no orphan
+is ever placed. The epoch is raised in one place,
+`wari_cap::revoke::reset_isolated`, which is the only way a CSpace goes
+to a new owner. Prior art for the epoch: the per-object version number
+an EROS capability carries, which KeyKOS calls the allocation count
+(Shapiro, Smith and Farber, "EROS: a fast capability system",
+SOSP '99). Host tests
 in `wari_cap::revoke::tests`:
 `pm88_revoke_reaches_the_child_of_a_deleted_cap` (the defect),
 `delete_hands_children_to_the_grandparent`,
@@ -390,33 +404,48 @@ in `wari_cap::revoke::tests`:
 `deleting_a_root_makes_its_children_roots`,
 `a_reused_slot_does_not_inherit_the_old_children` (the new occupant's
 revoke takes its own child and nothing else), and
-`insert_refuses_a_stale_or_dangling_parent_reference`; Kani:
-`delete_hands_the_children_to_the_grandparent`.
+`insert_refuses_a_stale_or_dangling_parent_reference`,
+`a_reference_from_the_previous_owner_never_matches_the_next` (same
+slot, same generation, different epoch) and
+`a_slot_retired_by_one_owner_is_usable_by_the_next`; Kani:
+`delete_hands_the_children_to_the_grandparent` and `capid_round_trips`.
 
 **When this breaks**: a single slot is re-occupied 65,535 times in
 one boot. The counter then saturates at `GENERATION_RETIRED`
 (`u16::MAX`) and the slot is **retired**: `insert` and
-`CSpace::insert_root` refuse it and `find_empty` skips it, so no two
-occupants of a slot ever carry the same generation and a cached handle
-that records one (the registered ring handles,
-`kernel/src/cap/ring_drain.rs`) cannot match a later cap. The cost is
-one slot of one CSpace, lost until that CSpace is rebuilt — today when
-its proc id is reused (see below); for the rest of the boot once
-teardown keeps the generations. That second case needs a decision
-before the kernel adopts teardown: a tenant can retire one of its own
-*boot-granted* slots (65 535 mint/delete cycles on it), and the next
-tenant given that proc id could then not be granted its caps. Host tests:
+`CSpace::insert_root` refuse it and `find_empty` skips it, so within
+one epoch no two occupants of a slot ever carry the same generation and
+a cached handle that records one (the registered ring handles,
+`kernel/src/cap/ring_drain.rs`) cannot match a later cap of the same
+owner. The cost is
+one slot of one CSpace, lost to the tenant that saturated it and only
+to that tenant: `reset_isolated` gives the next owner of the proc id
+every slot back, under a new epoch. So a tenant cannot make its proc
+id unusable by retiring a *boot-granted* slot (65 535 mint/delete
+cycles on it). Host tests:
 `a_retired_slot_takes_no_cap_and_is_skipped` (`wari_cap::cspace`) and
 `insert_refuses_a_retired_slot` (`wari_cap::revoke`).
 
-Still open: re-using a proc id rebuilds its CSpace with
-`CSpace::new()`, which resets every generation to 0
-(`kernel/src/cap/boot.rs`). `wari_cap::revoke::teardown` is the
-replacement — it empties a dead process's CSpace and keeps the
-generations (host tests `teardown_*` and the teardown step of the
-property test against the scan oracle; no Kani harness, see
-`wari-cap/src/proofs.rs`) — and the kernel adopts it with the
-process-exit teardown.
+The epoch saturates too, at `EPOCH_RETIRED` (2^24 − 1; 24 bits because
+the same counter is meant for IPC badges, next to the 8-bit proc id).
+`reset_isolated` then refuses, so that CSpace never gets another
+owner. Host test: `reset_isolated_refuses_a_retired_epoch`.
+
+Still open, for the process-exit teardown in the kernel:
+- `wari_cap::revoke::teardown` empties a dead process's CSpace (host
+  tests `teardown_*` and the teardown and recycle steps of the property
+  test against the scan oracle; no Kani harness, see
+  `wari-cap/src/proofs.rs`). The kernel does not call it yet.
+- The registered ring handles (`kernel/src/cap/ring_drain.rs`) record
+  the slot generation only, not the epoch. With the generations back
+  at 0 for each owner, a handle left in a reused proc id's table could
+  match the new owner's cap. The teardown must clear that table, or
+  the handle must record the epoch.
+- `modreg::alloc_proc_id` does not look at the epoch. Once proc ids
+  are reused it must skip one whose CSpace is retired, or every spawn
+  that lands on it fails in `install_tier1_grants`. `reset_isolated`
+  reports a retired epoch and a still-linked CSpace with the same
+  error today; the allocator will need to tell them apart.
 
 ### INV-18 · CSpace Slot Index Bounds *(Phase 1b)*
 
