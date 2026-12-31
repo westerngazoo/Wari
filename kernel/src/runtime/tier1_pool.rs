@@ -363,11 +363,10 @@ pub fn release(proc_id: u8) {
 /// kernel may safely touch this instance's `Store` (no wasmi frame
 /// of this instance can be live: its invocation is parked here).
 ///
-/// No-op if nothing was recorded. A failed write (offset out of
-/// bounds — the tenant passed a bogus pointer when it blocked)
-/// leaves the buffer unwritten; the resume value already carries
-/// the syscall's rc, and a tenant that lied about its own buffer
-/// only corrupts its own view (fails closed at the trust boundary).
+/// No-op if nothing was recorded. The write cannot fail: `ipc_recv`
+/// checks the buffer before it parks and `ipc_call` reads its message
+/// from it first, and linear memory only grows (PM-133). Were it to
+/// fail anyway, the buffer is left unwritten.
 pub fn flush_msg_to_linmem(proc_id: u8) {
     use crate::sched::process::NO_MSG_BUF;
     let (regs, ptr) = {

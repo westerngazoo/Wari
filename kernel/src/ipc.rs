@@ -125,6 +125,37 @@ fn read_msg(caller: &mut Caller<'_, Tier1HostState>, msg_ptr: u32) -> Result<Msg
     Ok(decode_msg(&buf))
 }
 
+/// Refuse a receive buffer that does not fit the caller's linear
+/// memory, before the receive has any effect (PM-133).
+///
+/// A receive consumes a parked sender, or parks the caller so that a
+/// later sender's message is written when it resumes. Finding the
+/// buffer bad at either of those points is too late: the sender was
+/// already taken off the endpoint with nothing left to wake it, or the
+/// message was dropped and the receiver told it arrived. Linear memory
+/// only grows, so a buffer that fits here still fits at delivery.
+///
+/// seL4 gets the same property by construction: the IPC buffer is a
+/// frame mapped and checked when the thread is configured, not an
+/// address passed on each receive.
+///
+/// # Errors
+/// `E_NOMEM` if the instance exports no memory; `E_INVAL` if
+/// `msg_ptr .. msg_ptr + MSG_BYTES` does not lie inside it.
+///
+/// # Panics
+/// Never.
+fn check_msg_buf(caller: &Caller<'_, Tier1HostState>, msg_ptr: u32) -> Result<(), i32> {
+    let memory = caller
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or(E_NOMEM)?;
+    match (msg_ptr as usize).checked_add(MSG_BYTES) {
+        Some(end) if end <= memory.data(caller).len() => Ok(()),
+        _ => Err(E_INVAL),
+    }
+}
+
 /// Write a message into the caller's own linear memory.
 fn write_msg(
     caller: &mut Caller<'_, Tier1HostState>,
@@ -294,6 +325,8 @@ fn do_send_like(
 
 /// `wari::ipc_recv(slot, msg_ptr) -> i32` — receive a message into
 /// `msg_ptr`; blocks if no sender is waiting.
+/// `E_INVAL` without side effects if the buffer does not fit the
+/// caller's linear memory ([`check_msg_buf`]).
 /// `E_NOMEM` without side effects if the kernel heap has no room to
 /// block the caller (`runtime::heap::room_to_suspend`, PM-115).
 pub fn ipc_recv_impl(
@@ -306,6 +339,11 @@ pub fn ipc_recv_impl(
         Ok((i, _)) => i,
         Err(e) => return Ok(e),
     };
+    // Before the endpoint is touched: nothing below may fail on the
+    // buffer (PM-133). After the cap check, like the pool check.
+    if let Err(e) = check_msg_buf(caller, msg_ptr) {
+        return Ok(e);
+    }
     // As in `do_send_like`: a recv may block (PM-115).
     if !crate::runtime::heap::room_to_suspend() {
         return Ok(E_NOMEM);
@@ -332,7 +370,7 @@ pub fn ipc_recv_impl(
                 }
             };
             if let Err(e) = write_msg(caller, msg_ptr, &msg) {
-                return Ok(e);
+                return Ok(e); // unreachable after check_msg_buf; fail closed
             }
             // Sender's fate depends on why it waited: a `call`er is
             // promoted to await our reply; a plain `send`er is done.

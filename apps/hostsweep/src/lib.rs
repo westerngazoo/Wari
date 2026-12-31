@@ -475,8 +475,8 @@ fn sweep_ipc(last: u32) {
     }
     // A valid Endpoint cap with an unreachable message: the send-like
     // calls read the message before they can block, so each must be
-    // refused, not parked. (`ipc_recv` reads nothing until a sender
-    // arrives; that case is `sweep_ipc_rendezvous`.)
+    // refused, not parked. (`ipc_recv` checks its buffer the same way;
+    // its cases are in `sweep_ipc_rendezvous`.)
     // SAFETY: extern host fns; the kernel validates every argument.
     unsafe {
         report(
@@ -543,33 +543,47 @@ fn sweep_misc(last: u32) {
     }
 }
 
-/// Two rendezvous whose receive buffer is outside linear memory.
-///
-/// The receiver (proc 2) parks in `ipc_recv` first. The sender (proc
-/// 3) then sends a valid message: delivery writes into the parked
-/// receiver's buffer when it resumes, and must fail without touching
-/// the kernel while the receiver runs on. The sender then sends again
-/// and parks, so when the receiver calls `ipc_recv` a second time a
-/// sender is already waiting: the receive is refused for its buffer,
-/// and what happens to that sender is the defect pinned by the test
+/// Receives with a buffer outside linear memory, with and without a
+/// sender waiting: each must be refused and cost the sender nothing
 /// (PM-133).
+///
+/// The receiver (proc 2) first receives with a bad buffer while nobody
+/// is sending, then parks with a good one. The sender (proc 3) sends
+/// twice: the first message completes that rendezvous, the second
+/// parks it. The receiver then tries the bad buffer again, with the
+/// sender waiting, and finally receives for good. Both tenants reach
+/// the end only if the refused receive left the sender where it was.
 fn sweep_ipc_rendezvous() {
     let msg = [0u8; MSG_BYTES];
+    let mut inbox = [0u8; MSG_BYTES];
+    let inbox_ptr = inbox.as_mut_ptr() as u32;
     // SAFETY: extern host fns; the kernel validates every argument.
     unsafe {
         if host::proc_self() == RECEIVER_PROC {
-            write(b"[sweep] ipc_recv parking with an unreachable buffer\r\n");
             report(
                 "ipc_recv",
-                "msg-max-parked",
+                "msg-max-no-sender",
                 host::ipc_recv(SLOT_IPC, u32::MAX),
-                Expect::Any,
+                Expect::Is(E_INVAL),
+            );
+            write(b"[sweep] ipc_recv parking for a sender\r\n");
+            report(
+                "ipc_recv",
+                "parked",
+                host::ipc_recv(SLOT_IPC, inbox_ptr),
+                Expect::Is(0),
             );
             report(
                 "ipc_recv",
                 "msg-max-sender-waiting",
                 host::ipc_recv(SLOT_IPC, u32::MAX),
                 Expect::Is(E_INVAL),
+            );
+            report(
+                "ipc_recv",
+                "after-refusal",
+                host::ipc_recv(SLOT_IPC, inbox_ptr),
+                Expect::Is(0),
             );
         } else {
             report(
@@ -578,12 +592,11 @@ fn sweep_ipc_rendezvous() {
                 host::ipc_send(SLOT_IPC, msg.as_ptr() as u32),
                 Expect::Is(0),
             );
-            write(b"[sweep] ipc_send parking for a receiver\r\n");
             report(
                 "ipc_send",
-                "parked",
+                "across-refused-receive",
                 host::ipc_send(SLOT_IPC, msg.as_ptr() as u32),
-                Expect::Any,
+                Expect::Is(0),
             );
         }
     }
