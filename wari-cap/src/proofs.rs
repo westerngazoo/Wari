@@ -63,7 +63,6 @@ fn arbitrary_non_empty_parent() -> Cap {
     Cap {
         badge: kani::any(),
         parent: CapId::ROOT,
-        generation: kani::any(),
         pool_index,
         kind,
         rights,
@@ -72,13 +71,13 @@ fn arbitrary_non_empty_parent() -> Cap {
 
 /// An arbitrary `CapId` inside `CapId::new`'s documented precondition
 /// (`proc_id < MAX_PROCS`; every `u8` slot is in range). Without the
-/// bound Kani picks (255, 255, u16::MAX), which encodes `CapId::ROOT`
-/// and trips the constructor's collision `debug_assert!` — a state no
-/// real cap can reach.
+/// bound Kani picks (255, 255, u16::MAX, u32::MAX), which encodes
+/// `CapId::ROOT` and trips the constructor's collision
+/// `debug_assert!` — a state no real cap can reach.
 fn arbitrary_cap_id() -> CapId {
     let proc_id: u8 = kani::any();
     kani::assume((proc_id as usize) < MAX_PROCS);
-    CapId::new(proc_id, kani::any(), kani::any())
+    CapId::new(proc_id, kani::any(), kani::any(), kani::any())
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -238,19 +237,19 @@ fn derive_never_rebadges() {
     }
 }
 
-/// `CapId` must be exactly 4 bytes (it wraps a `u32`).
+/// `CapId` must be exactly 8 bytes (it wraps a `u64`).
 #[kani::proof]
-fn capid_size_is_4_bytes() {
-    assert!(core::mem::size_of::<CapId>() == 4);
+fn capid_size_is_8_bytes() {
+    assert!(core::mem::size_of::<CapId>() == 8);
 }
 
 // ─────────────────────────────────────────────────────────────────
 // CapId encoding round-trip
 // ─────────────────────────────────────────────────────────────────
 
-/// `CapId::new(p, s, g).proc_id() == p` etc., for all in-range
+/// `CapId::new(p, s, g, e).proc_id() == p` etc., for all in-range
 /// inputs. The kernel relies on these accessors to recover (proc,
-/// slot, generation) from a stored CapId during the revocation
+/// slot, generation, epoch) from a stored CapId during the revocation
 /// walk; if encoding/decoding desynchronizes, parent-chain matches
 /// silently fail.
 #[kani::proof]
@@ -258,14 +257,16 @@ fn capid_round_trips() {
     let proc_id: u8 = kani::any();
     let slot: u8 = kani::any();
     let gen: u16 = kani::any();
+    let epoch: u32 = kani::any();
     // Avoid the ROOT collision corner case (handled by debug_assert
     // at construction time).
-    kani::assume(!(proc_id == u8::MAX && slot == u8::MAX && gen == u16::MAX));
+    kani::assume(!(proc_id == u8::MAX && slot == u8::MAX && gen == u16::MAX && epoch == u32::MAX));
 
-    let id = CapId::new(proc_id, slot, gen);
+    let id = CapId::new(proc_id, slot, gen, epoch);
     assert!(id.proc_id() == proc_id);
     assert!(id.slot() == slot);
     assert!(id.generation() == gen);
+    assert!(id.epoch() == epoch);
     assert!(!id.is_root());
 }
 
@@ -327,7 +328,6 @@ fn build_tree(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, parent: &[u
     let root = Cap {
         badge: kani::any(),
         parent: CapId::ROOT,
-        generation: 0,
         pool_index: ep,
         kind: ObjectKind::Endpoint,
         rights,
@@ -335,7 +335,7 @@ fn build_tree(cs: &mut [CSpace; MAX_PROCS], pools: &mut ObjectPools, parent: &[u
     insert(cs, AT[0].0, AT[0].1, root).unwrap();
     for i in 1..TREE_NODES {
         let (pp, ps) = AT[parent[i]];
-        let id = CapId::new(pp, ps, cs[pp as usize].generation(ps));
+        let id = cs[pp as usize].cap_id(pp, ps);
         let child = Cap::derive(&cs[pp as usize].get(ps), id, 0, 0).unwrap();
         insert(cs, AT[i].0, AT[i].1, child).unwrap();
     }
