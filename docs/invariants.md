@@ -658,10 +658,10 @@ only with the bits that leave the ring layout alone
 (`BoardDescriptor::write_masks`: no `EVENT_IDX`, `INDIRECT_DESC`,
 `RING_PACKED`). A queue that is still ready cannot be re-attached. A
 live descriptor is rewritten through a state that names nothing
-(`mmio::dma_mem::store`), and a re-aim is refused if pairing its old
-address with the new length, or the reverse, would leave the driver's
-memory (`reaim_keeps_mixtures_inside`) — a device need not read a
-descriptor in one step. The doorbell is ordered after the descriptor
+(`mmio::dma_mem::store`), and a re-aim is refused if pairing any
+address the descriptor has named since the claim with any length it
+has named would leave the driver's memory (`DescExtent`) — a device
+need not read a descriptor in one step, nor between two rewrites. The doorbell is ordered after the descriptor
 stores (`fence w,o`). The driver's self-check at
 init makes six attempts that must be refused (the sixth: a GMAC ring
 operation on this VirtIO board) and will not bring the device up if
@@ -1134,7 +1134,7 @@ is INV-32.
 | `kernel/src/runtime/sign.rs` (`verify` → `wari_sign::verify_with`) | ed25519 verify of envelope vs. `ACCEPTED_PUBKEY`                   | INV-13       | First gate before any Tier-2 wasmi parse |
 | `kernel/src/mmio/dma_mem.rs` (`claim`, `write_desc`, `read_desc`) | `static mut STATE` read/write (ring owner, entry count) | INV-1 | Single-hart host-fn context; raw pointers only, no reference to the static |
 | `kernel/src/mmio/dma_mem.rs` (`store`, `read_desc`, `claim`) | Volatile 64-bit access to `static mut MEM` (kernel-owned DMA descriptor tables) | INV-1, INV-25 | Bounds and alignment by construction; volatile because the device reads this memory |
-| `kernel/src/mmio/dma_mem.rs` (`is_claimed`, `owned`) | `static mut STATE` read; address-of `MEM` | INV-1 | Single-hart host-fn context; Copy read, no reference to the static |
+| `kernel/src/mmio/dma_mem.rs` (`is_claimed`, `owned`, `admit_span`) | `static mut STATE` read; address-of `MEM`; `static mut EXTENT` update (also reset in `claim`) | INV-1 | Single-hart host-fn context; `STATE` is a Copy read; the one `&mut` is to an `EXTENT` element and does not outlive `admit_span` |
 | `kernel/src/mmio/dwmac.rs` (`reg`) | `VolatilePtr::new` on a DWMAC4 register (`GMAC base + dwmac_reg` offset) | INV-3, INV-20, INV-25 | Base from the board descriptor, offsets fixed and inside the identity-mapped GMAC window; 4-byte aligned |
 | `kernel/src/mmio/mod.rs` (`barrier_before_device_write`) | `asm!("fence w,o")` | INV-7, INV-25 | Unprivileged barrier ordering descriptor stores before the doorbell |
 | `kernel/src/runtime/host_fns.rs` (`host_mmio_write8`) | `core::ptr::write_volatile` byte write to MMIO       | INV-3        | Validator-narrowed: only `is_uart_mmio_addr` addresses reach the volatile write; capability gate (`mmio_uart`) precedes |

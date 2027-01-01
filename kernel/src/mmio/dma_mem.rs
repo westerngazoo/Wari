@@ -24,7 +24,9 @@
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{fence, Ordering};
 
-use wari_validate::dma::{desc_index_ok, ring_entries_ok, DESC_SIZE, KERNEL_RING_ENTRIES};
+use wari_validate::dma::{
+    desc_index_ok, ring_entries_ok, DescExtent, DESC_SIZE, KERNEL_RING_ENTRIES,
+};
 
 use super::volatile::VolatilePtr;
 
@@ -57,6 +59,10 @@ static mut STATE: [RingState; RINGS] = [RingState {
     owner: None,
     entries: 0,
 }; RINGS];
+
+/// What each VirtIO descriptor has named since its ring was claimed.
+static mut EXTENT: [[DescExtent; KERNEL_RING_ENTRIES as usize]; RINGS] =
+    [[DescExtent::EMPTY; KERNEL_RING_ENTRIES as usize]; RINGS];
 
 /// Claim ring `ring` for the driver process `owner`, with `entries`
 /// descriptors, and return the address of its descriptor table for
@@ -95,6 +101,8 @@ pub fn claim(ring: usize, owner: u8, entries: u32) -> Option<u64> {
     for idx in 0..KERNEL_RING_ENTRIES {
         store(ring, idx, [0; DESC_SIZE]);
     }
+    // SAFETY: INV-1, as for STATE above.
+    unsafe { (*addr_of_mut!(EXTENT))[ring] = [DescExtent::EMPTY; KERNEL_RING_ENTRIES as usize] };
     // SAFETY: INV-1. Address-of only; nothing is read or written.
     let table = unsafe { addr_of_mut!((*addr_of_mut!(MEM))[ring]) };
     Some(table as u64)
@@ -132,6 +140,44 @@ pub fn owned(ring: usize, owner: u8) -> Option<(u64, u32)> {
     // SAFETY: INV-1. Address-of only; nothing is read or written.
     let table = unsafe { addr_of_mut!((*addr_of_mut!(MEM))[ring]) };
     Some((table as u64, state.entries))
+}
+
+/// Record that descriptor `idx` of ring `ring` is about to name
+/// `[pa, pa + len)`, for the VirtIO re-aim rule
+/// (`wari_validate::dma::DescExtent`).
+///
+/// Returns `false`, recording nothing, if the ring is not claimed by
+/// `owner`, `idx` is not one of its descriptors, or the rewrite could
+/// be mixed with an earlier one into a span outside
+/// `[mem_pa, mem_pa + mem_len)`. Never panics.
+pub fn admit_span(
+    ring: usize,
+    owner: u8,
+    idx: u32,
+    pa: u64,
+    len: u32,
+    mem_pa: u64,
+    mem_len: usize,
+) -> bool {
+    if ring >= RINGS {
+        return false;
+    }
+    // SAFETY: INV-1 — single hart; read of a Copy value.
+    let state = unsafe { (*addr_of_mut!(STATE))[ring] };
+    if state.owner != Some(owner) || !desc_index_ok(state.entries, idx) {
+        return false;
+    }
+    // SAFETY: INV-1 — single hart, host-fn context; `idx` is in
+    // bounds by the check above, and the reference does not outlive
+    // this function.
+    let extent = unsafe { &mut (*addr_of_mut!(EXTENT))[ring][idx as usize] };
+    match extent.admit(pa, len, mem_pa, mem_len) {
+        Some(next) => {
+            *extent = next;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Store `bytes` as descriptor `idx` of ring `ring`, on behalf of the
@@ -209,9 +255,8 @@ pub fn read_desc(ring: usize, owner: u8, idx: u32) -> Option<[u8; DESC_SIZE]> {
 /// the old length — can name memory outside the driver's. So the
 /// update goes through a state that names nothing. This covers every
 /// instantaneous state; it cannot cover a device that reads the two
-/// halves at different times, which is why callers also refuse a
-/// re-aim whose old/new mixtures would leave the driver's memory
-/// (`wari_validate::dma::reaim_keeps_mixtures_inside`).
+/// halves at different times, which is why VirtIO callers first pass
+/// [`admit_span`].
 ///
 /// 1. the upper half (bytes 8..16) is zeroed;
 /// 2. the lower half (bytes 0..8, the address on both engines) is

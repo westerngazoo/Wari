@@ -30,9 +30,10 @@
 //! device-writable, TX descriptors are not. Returns 0 on success,
 //! `E_PERM` without `Net + WRITE`, `E_INVAL` if the ring is not
 //! attached by the caller, `idx` is past its end, the span is not
-//! inside linear memory, or re-aiming a descriptor could let the
-//! device pair its old address with the new length (or the reverse)
-//! outside linear memory; `E_NOMEM` if the module exports no memory.
+//! inside linear memory, or (VirtIO) the descriptor has named an
+//! address that, paired with a length it has named, would leave linear
+//! memory (`wari_validate::dma::DescExtent`); `E_NOMEM` if the module
+//! exports no memory.
 //! On any error nothing is written.
 //!
 //! A ring comes into being when the driver attaches it:
@@ -80,8 +81,7 @@
 use wari_validate::board::DmaEngine;
 use wari_validate::dma::{
     dwmac_desc_status, dwmac_rx_buf_aligned, dwmac_rx_desc, dwmac_tx_desc, dwmac_tx_len_ok,
-    reaim_keeps_mixtures_inside, span_in_linmem, virtq_desc, virtq_desc_span, RingDir,
-    DWMAC_DESC_OWN, DWMAC_RBSZ,
+    span_in_linmem, virtq_desc, RingDir, DWMAC_DESC_OWN, DWMAC_RBSZ,
 };
 
 use super::cspace::MAX_PROCS;
@@ -155,11 +155,10 @@ pub fn nic_dma_set_buf_impl<T>(
     let desc = match crate::board::BOARD.dma_engine {
         DmaEngine::VirtioSplit => {
             // The descriptor may be live, and the device may pair the
-            // address of one version with the length of the other.
+            // address of one version with the length of another.
             // Refuse a re-aim whose mixtures would leave this module's
             // memory.
-            let (old_pa, old_len) = virtq_desc_span(&old);
-            if !reaim_keeps_mixtures_inside(old_pa, old_len, pa, len, mem_base, mem_len) {
+            if !dma_mem::admit_span(ring as usize, proc_id, idx, pa, len, mem_base, mem_len) {
                 return E_INVAL;
             }
             virtq_desc(pa, len, dir)

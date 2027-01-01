@@ -206,7 +206,8 @@ const HOST_E_INVAL: i32 = -2;
 /// end), 'DMAq' (a write to the queue-size register), 'DMAf' (a
 /// feature that changes the ring layout) and 'DMAg' (a GMAC ring
 /// operation on a VirtIO board). `val` is the kernel's return code;
-/// all must read `0xfffffffe`. The GMAC self-check reuses 'DMAo' and
+/// all must read `0xfffffffe`, as must 'DMAm' (the third of three
+/// re-aims whose mixture would leave memory). The GMAC self-check reuses 'DMAo' and
 /// 'DMAl' and adds its own (`vf2_inv25_self_check`).
 const TAG_DMA_OOB: u32 = 0x444D_416F;
 const TAG_DMA_IDX: u32 = 0x444D_4169;
@@ -217,6 +218,12 @@ const TAG_DMA_GMAC: u32 = 0x444D_4167;
 const TAG_DMA_GKICK: u32 = 0x444D_4168;
 const TAG_DMA_GREWIND: u32 = 0x444D_416A;
 const TAG_DMA_GSTATUS: u32 = 0x444D_4175;
+const TAG_DMA_MIX: u32 = 0x444D_416D;
+
+/// Bytes of one WASM linear-memory page.
+const WASM_PAGE: u32 = 0x1_0000;
+/// Length of the two short re-aims of the 'DMAm' self-check.
+const DMA_MIX_SHORT: u32 = 16;
 
 /// VirtIO MMIO `QueueNum` (VirtIO 1.2 §4.2.2). Kernel-owned: named
 /// here only for the self-check that the kernel refuses it.
@@ -2417,7 +2424,7 @@ fn init_virtio() -> Result<[u8; 6], ()> {
     // If any is accepted the containment is gone, and this driver
     // refuses to bring the device up rather than run on a kernel that
     // no longer checks. The adversarial test
-    // `tests/security/tests/dma_escape.rs` asserts all nine tags.
+    // `tests/security/tests/dma_escape.rs` asserts every tag.
     // The three `nic_dma_set_buf` below are deliberately invalid
     // hand-offs the kernel must refuse; if it accepts one, the driver
     // refuses to bring the device up, so nothing is DMA'd.
@@ -2449,8 +2456,29 @@ fn init_virtio() -> Result<[u8; 6], ()> {
     let mut status_sink = 0u32;
     let rc_gstatus = host::nic_dma_status(RING_RX, 0, &mut status_sink);
     let _ = host::drv_log_u32(TAG_DMA_GSTATUS, rc_gstatus as u32);
+    // DMAm: a device may pair the address of one version of a
+    // descriptor with the length of any other, not only the previous
+    // one. Aim the last TX descriptor (never made available to the
+    // device) short at the end of memory, short at the start, then
+    // long at the start: the third must be refused because of the
+    // first address. That descriptor then refuses lengths above 16
+    // until the ring is claimed again, so a future TX pool must not
+    // start from it without re-attaching.
+    let spare = QUEUE_SIZE - 1;
+    let mem_len = (core::arch::wasm32::memory_size(0) as u32).wrapping_mul(WASM_PAGE);
+    // SAFETY: INV-25 self-check; the descriptor is never published.
+    let rc_tail =
+        unsafe { host::nic_dma_set_buf(RING_TX, spare, mem_len - DMA_MIX_SHORT, DMA_MIX_SHORT) };
+    // SAFETY: INV-25 self-check, as above.
+    let rc_head = unsafe { host::nic_dma_set_buf(RING_TX, spare, 0, DMA_MIX_SHORT) };
+    // SAFETY: INV-25 self-check, as above.
+    let rc_mix = unsafe { host::nic_dma_set_buf(RING_TX, spare, 0, ETH_FRAME_MAX as u32) };
+    let _ = host::drv_log_u32(TAG_DMA_MIX, rc_mix as u32);
+    if rc_tail != 0 || rc_head != 0 {
+        return Err(());
+    }
     if [
-        rc_oob, rc_idx, rc_len, rc_qnum, rc_feat, rc_gmac, rc_gkick, rc_grewind, rc_gstatus,
+        rc_oob, rc_idx, rc_len, rc_qnum, rc_feat, rc_gmac, rc_gkick, rc_grewind, rc_gstatus, rc_mix,
     ]
     .iter()
     .any(|&rc| rc != HOST_E_INVAL)
